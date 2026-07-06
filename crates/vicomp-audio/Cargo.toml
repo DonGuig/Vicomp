@@ -1,0 +1,11 @@
+[package]
+name = "vicomp-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+vicomp-core.workspace = true
+# cpal / symphonia added when audio output lands (Phase 1).

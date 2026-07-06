@@ -1,0 +1,21 @@
+[package]
+name = "vicomp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+default-run = "vicomp"
+
+[[bin]]
+name = "vicomp"
+path = "src/main.rs"
+
+[dependencies]
+vicomp-core.workspace = true
+vicomp-decode.workspace = true
+vicomp-render.workspace = true
+vicomp-audio.workspace = true
+eframe = { version = "0.35.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+rfd = "0.17.2"
+# eframe / egui / egui-wgpu / rfd added during the render-slice step via `cargo add`.

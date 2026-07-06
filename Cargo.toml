@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vicomp-core",
+    "crates/vicomp-decode",
+    "crates/vicomp-render",
+    "crates/vicomp-audio",
+    "app/vicomp",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+authors = ["HAL Art"]
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+vicomp-core = { path = "crates/vicomp-core" }
+vicomp-decode = { path = "crates/vicomp-decode" }
+vicomp-render = { path = "crates/vicomp-render" }
+vicomp-audio = { path = "crates/vicomp-audio" }
+
+# Shared third-party deps are declared here and resolved to concrete
+# versions by `cargo add` during scaffolding so the whole workspace stays aligned.
+
+[profile.dev]
+# Video decode/upload is unusable in a fully-unoptimized build; optimize deps.
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

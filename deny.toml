@@ -1,0 +1,35 @@
+# cargo-deny configuration — commercial license safety gate.
+# Run: cargo deny check licenses
+#
+# Vicomp is a proprietary commercial product. Only permissive / weak-file-copyleft
+# licenses are allowed in the dependency tree. Strong copyleft (GPL/AGPL/LGPL that
+# would force source disclosure or relinking obligations) must NOT appear.
+# FFmpeg (libav*, LGPL) is intentionally NOT a build/link dependency — it is supplied
+# by the user at runtime — so it must never show up here.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",       # weak, file-level copyleft — OK to link into a proprietary app
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.9
+# Our own crates are marked LicenseRef-Proprietary; don't try to validate them.
+private = { ignore = true }
+
+[bans]
+# Fail the build if any strong-copyleft license sneaks in via a transitive dep.
+# (cargo-deny errors on licenses not in `allow`; this section is for crate bans.)
+multiple-versions = "warn"
+
+[advisories]
+yanked = "deny"

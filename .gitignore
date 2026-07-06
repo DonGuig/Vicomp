@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local test media (kept out of the repo; see assets/README.md)
+/assets/*.mov
+/assets/*.mp4
+/assets/*.mkv
+/assets/*.mxf
+/assets/*.prores
+
+# OS / editor cruft
+.DS_Store
+.idea/
+.vscode/

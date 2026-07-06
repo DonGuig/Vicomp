@@ -1,0 +1,75 @@
+// YUV(4:2:0) → RGB conversion + aspect-fit quad.
+//
+// The quad is generated from the vertex index (no vertex buffer). `quad_scale`
+// letterboxes the video inside its egui rect; the area outside the quad is left
+// as whatever egui already painted (a dark panel background).
+
+struct Uniforms {
+    quad_scale : vec2<f32>,
+    range_full : u32,   // 0 = limited (16..235), 1 = full (0..255)
+    space_709  : u32,   // 0 = BT.601, 1 = BT.709
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+
+@group(1) @binding(0) var tex_y : texture_2d<f32>;
+@group(1) @binding(1) var tex_u : texture_2d<f32>;
+@group(1) @binding(2) var tex_v : texture_2d<f32>;
+@group(1) @binding(3) var samp  : sampler;
+
+struct VsOut {
+    @builtin(position) pos : vec4<f32>,
+    @location(0) uv : vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
+    // Triangle-strip quad: BL, BR, TL, TR.
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 1.0,  1.0),
+    );
+    let c = corners[vid];
+    var out : VsOut;
+    out.pos = vec4<f32>(c * u.quad_scale, 0.0, 1.0);
+    // Flip V so texture row 0 maps to the top of the screen.
+    out.uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
+    let y_raw = textureSample(tex_y, samp, in.uv).r;
+    let u_raw = textureSample(tex_u, samp, in.uv).r;
+    let v_raw = textureSample(tex_v, samp, in.uv).r;
+
+    var y = y_raw;
+    var cb = u_raw - 0.5;
+    var cr = v_raw - 0.5;
+
+    if (u.range_full == 0u) {
+        // Expand limited range to full.
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        cb = cb * (255.0 / 224.0);
+        cr = cr * (255.0 / 224.0);
+    }
+
+    var rgb : vec3<f32>;
+    if (u.space_709 == 1u) {
+        rgb = vec3<f32>(
+            y + 1.5748 * cr,
+            y - 0.1873 * cb - 0.4681 * cr,
+            y + 1.8556 * cb,
+        );
+    } else {
+        rgb = vec3<f32>(
+            y + 1.402 * cr,
+            y - 0.344136 * cb - 0.714136 * cr,
+            y + 1.772 * cb,
+        );
+    }
+
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

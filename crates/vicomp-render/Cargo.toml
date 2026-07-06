@@ -1,0 +1,19 @@
+[package]
+name = "vicomp-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+bytemuck = "1"
+egui = "0.35"
+egui-wgpu = "0.35"
+vicomp-core.workspace = true
+vicomp-decode.workspace = true
+wgpu = "29"
+
+[dev-dependencies]
+pollster = "0.4"
+# wgpu / bytemuck added during the render-slice step via `cargo add`.
