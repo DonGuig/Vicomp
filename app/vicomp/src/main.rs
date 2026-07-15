@@ -31,6 +31,10 @@ struct Source {
     decoder: Box<dyn Decoder>,
     current: Option<Arc<Frame>>,
     offset: Seconds,
+    /// Value shown in the offset drag control. Applied to `offset` only when the
+    /// drag ends — retargeting the decoder at every intermediate value would
+    /// force a re-seek per mouse move and make playback stagger.
+    offset_edit: Seconds,
 }
 
 struct App {
@@ -110,7 +114,7 @@ impl App {
     /// Install a decoder into `slot`. Keeps the clock position, so loading B
     /// doesn't restart A.
     fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>) {
-        self.sources[slot] = Some(Source { decoder, current: None, offset: 0.0 });
+        self.sources[slot] = Some(Source { decoder, current: None, offset: 0.0, offset_edit: 0.0 });
         self.recompute_duration();
     }
 
@@ -211,12 +215,17 @@ impl eframe::App for App {
                     let Some(src) = src else { continue };
                     ui.label(format!("{} offset", SLOT_NAMES[slot]));
                     let resp = ui.add(
-                        egui::DragValue::new(&mut src.offset)
+                        egui::DragValue::new(&mut src.offset_edit)
                             .speed(0.01)
                             .fixed_decimals(3)
                             .suffix(" s"),
                     );
-                    offset_changed |= resp.changed();
+                    // Commit on drag release; typed edits (no drag) commit as they land.
+                    let commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
+                    if commit && src.offset_edit != src.offset {
+                        src.offset = src.offset_edit;
+                        offset_changed = true;
+                    }
                     ui.separator();
                 }
                 ui.label(&self.status);
