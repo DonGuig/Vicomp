@@ -1,7 +1,8 @@
 //! Decode via a **user-supplied** `ffmpeg` binary by piping raw `yuv420p` frames
 //! from its stdout. This backend links no FFmpeg code and ships no FFmpeg binary —
-//! it just executes whatever `ffmpeg`/`ffprobe` the user has installed, which is
-//! the core of Vicomp's licensing posture.
+//! it just executes whatever `ffmpeg` the user has installed, which is the core
+//! of Vicomp's licensing posture. Probing also goes through `ffmpeg` alone (by
+//! parsing its `-i` diagnostics) so `ffmpeg` is the only external tool required.
 //!
 //! Frame addressing: sequential reads advance one frame at a time; a jump forward
 //! within a short window is served by reading forward, while a backward jump or a
@@ -19,42 +20,22 @@ use crate::{DecodeError, Frame};
 /// (respawn) instead, since decoding-and-discarding that many frames is slower.
 const FORWARD_SEEK_THRESHOLD: i64 = 48;
 
-/// Locations of the user's FFmpeg executables. Only `ffmpeg` is required;
-/// `ffprobe` is used for probing when present, otherwise we parse `ffmpeg -i`
-/// output (some distributions, including the user's, ship `ffmpeg` alone).
+/// Location of the user's `ffmpeg` executable — the only external tool Vicomp
+/// requires (decoding and probing both go through it).
 #[derive(Debug, Clone)]
 pub struct FfmpegTools {
     pub ffmpeg: PathBuf,
-    pub ffprobe: Option<PathBuf>,
 }
 
 impl FfmpegTools {
-    /// Find `ffmpeg` on `PATH` (required); pick up `ffprobe` too if it's there.
+    /// Find `ffmpeg` on `PATH`.
     pub fn locate() -> Option<Self> {
-        Some(Self {
-            ffmpeg: which("ffmpeg")?,
-            ffprobe: which("ffprobe"),
-        })
+        Some(Self { ffmpeg: which("ffmpeg")? })
     }
 
-    /// Use an explicit `ffmpeg` path (e.g. one the user set in preferences),
-    /// discovering `ffprobe` alongside it or on `PATH`.
+    /// Use an explicit `ffmpeg` path (e.g. one the user set in preferences).
     pub fn from_ffmpeg(ffmpeg: impl Into<PathBuf>) -> Self {
-        let ffmpeg = ffmpeg.into();
-        let sibling = ffmpeg.parent().map(|d| d.join(if cfg!(windows) {
-            "ffprobe.exe"
-        } else {
-            "ffprobe"
-        }));
-        let ffprobe = sibling
-            .filter(|p| p.is_file())
-            .or_else(|| which("ffprobe"));
-        Self { ffmpeg, ffprobe }
-    }
-
-    /// Use explicit paths for both executables.
-    pub fn new(ffmpeg: impl Into<PathBuf>, ffprobe: Option<PathBuf>) -> Self {
-        Self { ffmpeg: ffmpeg.into(), ffprobe }
+        Self { ffmpeg: ffmpeg.into() }
     }
 }
 
@@ -81,72 +62,16 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Probe a media file's first video stream. Uses `ffprobe` when available,
-/// otherwise falls back to parsing `ffmpeg -i` diagnostics.
+/// Probe a media file's first video stream by parsing `ffmpeg -i` diagnostics.
 pub fn probe(tools: &FfmpegTools, media: &Path) -> Result<VideoInfo, DecodeError> {
-    match &tools.ffprobe {
-        Some(ffprobe) => probe_with_ffprobe(ffprobe, media),
-        None => probe_with_ffmpeg(&tools.ffmpeg, media),
-    }
-}
-
-/// Structured probe via `ffprobe` (preferred).
-fn probe_with_ffprobe(ffprobe: &Path, media: &Path) -> Result<VideoInfo, DecodeError> {
-    let output = Command::new(ffprobe)
-        .args([
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,r_frame_rate,codec_name",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1",
-        ])
-        .arg(media)
-        .output()
-        .map_err(|e| DecodeError::ToolNotFound(format!("{}: {e}", ffprobe.display())))?;
-
-    if !output.status.success() {
-        return Err(DecodeError::Open(String::from_utf8_lossy(&output.stderr).into_owned()));
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut fps = 0.0f64;
-    let mut duration = 0.0f64;
-    let mut codec = String::new();
-    for line in text.lines() {
-        let Some((key, val)) = line.split_once('=') else { continue };
-        match key.trim() {
-            "width" => width = val.trim().parse().unwrap_or(0),
-            "height" => height = val.trim().parse().unwrap_or(0),
-            "codec_name" => codec = val.trim().to_string(),
-            "r_frame_rate" => fps = parse_rational(val.trim()),
-            "duration" => duration = val.trim().parse().unwrap_or(0.0),
-            _ => {}
-        }
-    }
-
-    if width == 0 || height == 0 || fps <= 0.0 {
-        return Err(DecodeError::Open(format!(
-            "incomplete probe (w={width} h={height} fps={fps}) for {}",
-            media.display()
-        )));
-    }
-
-    Ok(VideoInfo { width, height, fps, duration, codec })
-}
-
-/// Fallback probe that parses `ffmpeg -i <file>` diagnostics from stderr.
-/// Used when `ffprobe` is not installed alongside `ffmpeg`.
-fn probe_with_ffmpeg(ffmpeg: &Path, media: &Path) -> Result<VideoInfo, DecodeError> {
     // `-i` with no output makes ffmpeg print stream info then exit non-zero;
     // that non-zero status is expected, so we parse stderr regardless.
-    let output = Command::new(ffmpeg)
+    let output = Command::new(&tools.ffmpeg)
         .args(["-hide_banner", "-i"])
         .arg(media)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| DecodeError::ToolNotFound(format!("{}: {e}", ffmpeg.display())))?;
+        .map_err(|e| DecodeError::ToolNotFound(format!("{}: {e}", tools.ffmpeg.display())))?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     parse_ffmpeg_info(&stderr).ok_or_else(|| {
@@ -161,12 +86,17 @@ fn parse_ffmpeg_info(stderr: &str) -> Option<VideoInfo> {
     for line in stderr.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Duration:") {
-            // "00:00:04.00, start: ..., bitrate: ..."
+            // "00:00:04.00, start: ..., bitrate: ..." (or "N/A" when unknown,
+            // which `parse_hms` turns into 0.0 — callers already treat a 0.0
+            // duration as "unknown" and clamp to at least one frame).
             if let Some(hms) = rest.split(',').next() {
                 duration = parse_hms(hms.trim());
             }
         }
-        if video_line.is_none() && t.contains(": Video:") {
+        // Skip attached-picture streams (e.g. embedded cover art in an audio
+        // file): ffmpeg tags these "(attached pic)" and they aren't playable
+        // video, so take the first *real* video stream instead.
+        if video_line.is_none() && t.contains(": Video:") && !t.contains("(attached pic)") {
             video_line = Some(line);
         }
     }
@@ -194,22 +124,30 @@ fn parse_ffmpeg_info(stderr: &str) -> Option<VideoInfo> {
         }
     }
 
-    // fps: the number immediately preceding the "fps" token. Tokens can carry
-    // trailing punctuation (e.g. "fps,"), so strip non-alphabetic edges first.
-    let mut fps = 0.0f64;
+    // fps: the number immediately preceding the "fps" token. Some variable
+    // frame rate or raw streams omit "fps" entirely and only print "tbr"
+    // (the container's time base), so fall back to that.
     let toks: Vec<&str> = vline.split_whitespace().collect();
-    for (i, tok) in toks.iter().enumerate() {
-        if tok.trim_matches(|c: char| !c.is_ascii_alphabetic()) == "fps" && i > 0 {
-            let num = toks[i - 1].trim_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
-            fps = num.parse().unwrap_or(0.0);
-            break;
-        }
-    }
+    let fps = rate_before_token(&toks, "fps")
+        .or_else(|| rate_before_token(&toks, "tbr"))
+        .unwrap_or(0.0);
 
     if width == 0 || height == 0 || fps <= 0.0 {
         return None;
     }
     Some(VideoInfo { width, height, fps, duration, codec })
+}
+
+/// Find the number immediately preceding a labeled token such as "fps" or
+/// "tbr" (e.g. "25 fps," or "30000/1001 tbr,"), stripping trailing punctuation.
+fn rate_before_token(toks: &[&str], label: &str) -> Option<f64> {
+    toks.iter().enumerate().find_map(|(i, tok)| {
+        if i == 0 || tok.trim_matches(|c: char| !c.is_ascii_alphabetic()) != label {
+            return None;
+        }
+        let num = toks[i - 1].trim_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
+        num.parse().ok()
+    })
 }
 
 /// Parse "HH:MM:SS.ss" into seconds.
@@ -219,18 +157,6 @@ fn parse_hms(s: &str) -> f64 {
         total = total * 60.0 + part.parse::<f64>().unwrap_or(0.0);
     }
     total
-}
-
-/// Parse an `ffprobe` rational like `"30000/1001"` or `"25/1"` into fps.
-fn parse_rational(s: &str) -> f64 {
-    match s.split_once('/') {
-        Some((n, d)) => {
-            let n: f64 = n.parse().unwrap_or(0.0);
-            let d: f64 = d.parse().unwrap_or(1.0);
-            if d != 0.0 { n / d } else { 0.0 }
-        }
-        None => s.parse().unwrap_or(0.0),
-    }
 }
 
 /// A [`Decoder`](crate::Decoder) backed by a piped `ffmpeg` subprocess.
@@ -380,14 +306,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_rational_handles_common_forms() {
-        assert!((parse_rational("25/1") - 25.0).abs() < 1e-9);
-        assert!((parse_rational("30000/1001") - 29.970029).abs() < 1e-4);
-        assert!((parse_rational("24") - 24.0).abs() < 1e-9);
-        assert_eq!(parse_rational("1/0"), 0.0);
-    }
-
-    #[test]
     fn parse_hms_seconds() {
         assert!((parse_hms("00:00:04.00") - 4.0).abs() < 1e-9);
         assert!((parse_hms("01:02:03.5") - 3723.5).abs() < 1e-9);
@@ -405,5 +323,40 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mp4':
         assert!((info.fps - 25.0).abs() < 1e-9);
         assert!((info.duration - 4.0).abs() < 1e-9);
         assert_eq!(info.codec, "h264");
+    }
+
+    #[test]
+    fn parse_ffmpeg_info_skips_attached_pic_cover_art() {
+        // An audio file with an embedded cover-art "video" stream ahead of it
+        // in stream order should not be mistaken for the playable video.
+        let stderr = "\
+Input #0, mp3, from 'song.mp3':
+  Duration: 00:03:30.00, start: 0.000000, bitrate: 128 kb/s
+  Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s
+  Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc), 600x600 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn (attached pic)
+";
+        assert!(parse_ffmpeg_info(stderr).is_none());
+    }
+
+    #[test]
+    fn parse_ffmpeg_info_falls_back_to_tbr_when_fps_absent() {
+        // Some VFR/raw streams omit the "fps" figure entirely and only print
+        // the container's "tbr" time base.
+        let stderr = "\
+Input #0, matroska,webm, from 'x.mkv':
+  Duration: 00:00:10.00, start: 0.000000, bitrate: 500 kb/s
+  Stream #0:0: Video: vp9, yuv420p(progressive), 640x480 [SAR 1:1 DAR 4:3], 30 tbr, 1k tbn\n";
+        let info = parse_ffmpeg_info(stderr).expect("should parse via tbr fallback");
+        assert!((info.fps - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_ffmpeg_info_handles_unknown_duration() {
+        let stderr = "\
+Input #0, mpegts, from 'stream.ts':
+  Duration: N/A, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: h264 (High), yuv420p(progressive), 1280x720 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 50 tbn\n";
+        let info = parse_ffmpeg_info(stderr).expect("should parse despite unknown duration");
+        assert_eq!(info.duration, 0.0);
     }
 }

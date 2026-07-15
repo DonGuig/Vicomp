@@ -9,8 +9,8 @@
 //! * [`SyntheticDecoder`] — a dependency-free test-pattern generator used to
 //!   exercise the render/clock pipeline without any media or external tools.
 //!
-//! Later: OS decoders (VideoToolbox / Media Foundation) and optionally linked
-//! `libav*`, added as further `Decoder` implementations with no downstream changes.
+//! Later: OS decoders (VideoToolbox / Media Foundation), added as further
+//! `Decoder` implementations with no downstream changes.
 
 mod frame;
 pub mod ffmpeg_cli;
@@ -21,9 +21,9 @@ use vicomp_core::{Seconds, VideoInfo};
 
 /// A source of decoded video frames, addressed by presentation time.
 ///
-/// Implementations own whatever decode state they need (subprocess, libav context,
-/// OS session) and are single-threaded from the caller's perspective; the app runs
-/// each decoder on its own worker thread.
+/// Implementations own whatever decode state they need (subprocess, OS session)
+/// and are single-threaded from the caller's perspective; the app runs each
+/// decoder on its own worker thread.
 pub trait Decoder: Send {
     /// Stream metadata discovered when the decoder was opened.
     fn info(&self) -> &VideoInfo;
@@ -44,7 +44,7 @@ pub trait Decoder: Send {
 /// Errors surfaced by a decoder backend.
 #[derive(Debug)]
 pub enum DecodeError {
-    /// The `ffmpeg`/`ffprobe` binary could not be found or launched.
+    /// The `ffmpeg` binary could not be found or launched.
     ToolNotFound(String),
     /// The media could not be probed or opened.
     Open(String),
@@ -107,11 +107,11 @@ impl Decoder for SyntheticDecoder {
         let t = vicomp_core::frame_start_pts(idx, self.info.fps);
 
         let (wu, hu) = (w as usize, h as usize);
-        let cw = wu.div_ceil(2);
+        let cw: usize = wu.div_ceil(2);
         let ch = hu.div_ceil(2);
         let mut y = vec![0u8; wu * hu];
         let mut u = vec![128u8; cw * ch];
-        let mut v = vec![128u8; cw * ch];
+        let mut v: Vec<u8> = vec![128u8; cw * ch];
 
         let phase = (t * 40.0) as i64;
         for row in 0..hu {

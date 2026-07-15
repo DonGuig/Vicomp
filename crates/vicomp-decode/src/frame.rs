@@ -58,10 +58,10 @@ impl Frame {
     /// exactly as `ffmpeg -f rawvideo -pix_fmt yuv420p` emits it.
     pub fn from_yuv420p(pts: Seconds, width: u32, height: u32, data: &[u8]) -> Option<Self> {
         let (w, h) = (width as usize, height as usize);
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
+        let cw: usize = w.div_ceil(2);
+        let ch: usize = h.div_ceil(2);
         let y_size = w * h;
-        let c_size = cw * ch;
+        let c_size: usize = cw * ch;
         if data.len() < y_size + 2 * c_size {
             return None;
         }

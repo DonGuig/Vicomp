@@ -20,11 +20,7 @@ fn decodes_real_clip_forward_and_backward() {
         eprintln!("ffmpeg not found on PATH — skipping real-decode test");
         return;
     };
-    eprintln!(
-        "using ffmpeg={} ffprobe={:?}",
-        tools.ffmpeg.display(),
-        tools.ffprobe
-    );
+    eprintln!("using ffmpeg={}", tools.ffmpeg.display());
 
     let mut dec = FfmpegCliDecoder::open(tools, clip).expect("open+probe");
     let info = dec.info().clone();
