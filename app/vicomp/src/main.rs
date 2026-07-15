@@ -41,6 +41,11 @@ struct App {
     clock: PlaybackClock,
     /// Index = compositor slot: 0 = A (left), 1 = B (right).
     sources: [Option<Source>; 2],
+    /// Subtracted from the clock's position before adding a source's own offset,
+    /// so the earliest-starting source (the one with the largest offset) is pinned
+    /// to timeline position 0. Keeps a positive offset from cropping that source's
+    /// lead-in instead of stretching the timeline. See `recompute_duration`.
+    master_shift: Seconds,
     tools: Option<FfmpegTools>,
     status: String,
 }
@@ -69,6 +74,7 @@ impl App {
         Self {
             clock: PlaybackClock::new(0.0),
             sources: [None, None],
+            master_shift: 0.0,
             tools,
             status,
         }
@@ -112,21 +118,31 @@ impl App {
     }
 
     /// Install a decoder into `slot`. Keeps the clock position, so loading B
-    /// doesn't restart A.
+    /// doesn't restart A. Starts playback, so opening a video immediately plays it.
     fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>) {
         self.sources[slot] = Some(Source { decoder, current: None, offset: 0.0, offset_edit: 0.0 });
         self.recompute_duration();
+        self.clock.play();
     }
 
-    /// Timeline spans to the latest source end. A source occupies master time
-    /// `[-offset, duration - offset]` (same semantics as `Session::recompute_duration`).
+    /// Timeline spans to the latest source end, and position 0 is pinned to
+    /// whichever source starts earliest (the one with the largest offset) — so a
+    /// positive offset stretches the timeline exactly like a negative one, instead
+    /// of cropping that source's lead-in.
     fn recompute_duration(&mut self) {
+        self.master_shift = self
+            .sources
+            .iter()
+            .flatten()
+            .map(|s| s.offset)
+            .fold(0.0_f64, f64::max);
         let end = self
             .sources
             .iter()
             .flatten()
             .map(|s| s.decoder.info().duration - s.offset)
-            .fold(0.0_f64, f64::max);
+            .fold(0.0_f64, f64::max)
+            + self.master_shift;
         self.clock.set_duration(end);
     }
 
@@ -143,10 +159,19 @@ impl App {
     /// Pull, for every source, the frame that should be on screen at the current
     /// master time plus that source's offset.
     fn update_frames(&mut self) {
-        let master = self.clock.now();
+        let master = self.clock.now() - self.master_shift;
         for (slot, src) in self.sources.iter_mut().enumerate() {
             let Some(src) = src else { continue };
-            match src.decoder.frame_at(master + src.offset) {
+            let target = master + src.offset;
+            let duration = src.decoder.info().duration;
+            if target < 0.0 || target > duration {
+                // Outside this source's own timeline — before its start (delayed by
+                // a negative offset) or past its end (it's shorter than others) —
+                // show black instead of freezing on the first/last frame.
+                src.current = None;
+                continue;
+            }
+            match src.decoder.frame_at(target) {
                 Ok(Some(frame)) => src.current = Some(Arc::new(frame)),
                 Ok(None) => {} // end of stream: keep last frame
                 Err(e) => self.status = format!("{} decode error: {e}", SLOT_NAMES[slot]),
