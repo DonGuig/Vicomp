@@ -1,6 +1,6 @@
-//! Vicomp — side-by-side video comparison. Phase 0 vertical slice: open one video
-//! (via a user-supplied ffmpeg) or a synthetic test pattern, and play it back
-//! through the wgpu YUV compositor, driven by the master clock.
+//! Vicomp — side-by-side video comparison. Phase 1 (first slice): open up to two
+//! videos (via a user-supplied ffmpeg) or synthetic test patterns and play them
+//! side by side, synchronized by the master clock with a per-source time offset.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,22 +12,31 @@ use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
 use vicomp_decode::{Decoder, Frame, SyntheticDecoder};
 use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 
+const SLOT_NAMES: [&str; 2] = ["A", "B"];
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("Vicomp")
-            .with_inner_size([1100.0, 720.0]),
+            .with_inner_size([1400.0, 720.0]),
         ..Default::default()
     };
     eframe::run_native("Vicomp", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
+/// One loaded video: its decoder, the frame currently on screen, and its
+/// alignment offset on the master timeline (see `PlaybackClock::source_pts`).
+struct Source {
+    decoder: Box<dyn Decoder>,
+    current: Option<Arc<Frame>>,
+    offset: Seconds,
+}
+
 struct App {
     clock: PlaybackClock,
-    decoder: Option<Box<dyn Decoder>>,
-    fps: f64,
-    current: Option<Arc<Frame>>,
+    /// Index = compositor slot: 0 = A (left), 1 = B (right).
+    sources: [Option<Source>; 2],
     tools: Option<FfmpegTools>,
     status: String,
 }
@@ -49,31 +58,30 @@ impl App {
 
         let tools = FfmpegTools::locate();
         let status = match &tools {
-            Some(t) => format!(
-                "ffmpeg: {}{}",
-                t.ffmpeg.display(),
-                if t.ffprobe.is_none() { "  (ffprobe not found — using ffmpeg probe)" } else { "" }
-            ),
+            Some(t) => format!("ffmpeg: {}", t.ffmpeg.display()),
             None => "ffmpeg not found on PATH — only the test pattern is available".to_string(),
         };
 
         Self {
             clock: PlaybackClock::new(0.0),
-            decoder: None,
-            fps: 25.0,
-            current: None,
+            sources: [None, None],
             tools,
             status,
         }
     }
 
-    fn load_synthetic(&mut self) {
-        let dec = SyntheticDecoder::new(1280, 720, 25.0, 60.0);
-        self.set_decoder(Box::new(dec));
-        self.status = "Loaded synthetic test pattern (1280×720 @ 25fps)".to_string();
+    fn load_synthetic(&mut self, slot: usize) {
+        // Slightly different geometry per slot so A and B are distinguishable.
+        let dec = if slot == 0 {
+            SyntheticDecoder::new(1280, 720, 25.0, 60.0)
+        } else {
+            SyntheticDecoder::new(960, 720, 25.0, 60.0)
+        };
+        self.set_source(slot, Box::new(dec));
+        self.status = format!("{}: synthetic test pattern", SLOT_NAMES[slot]);
     }
 
-    fn open_file(&mut self) {
+    fn open_file(&mut self, slot: usize) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Video", &["mp4", "mov", "mkv", "m4v", "avi", "webm", "mxf"])
             .pick_file()
@@ -88,47 +96,75 @@ impl App {
             Ok(dec) => {
                 let info = dec.info().clone();
                 self.status = format!(
-                    "{}  —  {}×{} @ {:.3}fps  {}  {:.1}s",
+                    "{}: {}  —  {}×{} @ {:.3}fps  {}  {:.1}s",
+                    SLOT_NAMES[slot],
                     path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
                     info.width, info.height, info.fps, info.codec, info.duration
                 );
-                self.set_decoder(Box::new(dec));
+                self.set_source(slot, Box::new(dec));
             }
-            Err(e) => self.status = format!("Open failed: {e}"),
+            Err(e) => self.status = format!("Open {} failed: {e}", SLOT_NAMES[slot]),
         }
     }
 
-    fn set_decoder(&mut self, dec: Box<dyn Decoder>) {
-        let info = dec.info();
-        self.fps = info.fps;
-        self.clock = PlaybackClock::new(info.duration.max(1.0 / info.fps));
-        self.decoder = Some(dec);
-        self.current = None;
+    /// Install a decoder into `slot`. Keeps the clock position, so loading B
+    /// doesn't restart A.
+    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>) {
+        self.sources[slot] = Some(Source { decoder, current: None, offset: 0.0 });
+        self.recompute_duration();
     }
 
-    /// Pull the frame that should be on screen for the current clock position.
-    fn update_frame(&mut self) {
-        let Some(dec) = self.decoder.as_mut() else { return };
-        let target: Seconds = self.clock.now();
-        match dec.frame_at(target) {
-            Ok(Some(frame)) => self.current = Some(Arc::new(frame)),
-            Ok(None) => {} // end of stream: keep last frame
-            Err(e) => self.status = format!("Decode error: {e}"),
+    /// Timeline spans to the latest source end. A source occupies master time
+    /// `[-offset, duration - offset]` (same semantics as `Session::recompute_duration`).
+    fn recompute_duration(&mut self) {
+        let end = self
+            .sources
+            .iter()
+            .flatten()
+            .map(|s| s.decoder.info().duration - s.offset)
+            .fold(0.0_f64, f64::max);
+        self.clock.set_duration(end);
+    }
+
+    /// Frame-step reference: the first loaded source, per the sync design.
+    fn reference_fps(&self) -> f64 {
+        self.sources
+            .iter()
+            .flatten()
+            .next()
+            .map(|s| s.decoder.info().fps)
+            .unwrap_or(25.0)
+    }
+
+    /// Pull, for every source, the frame that should be on screen at the current
+    /// master time plus that source's offset.
+    fn update_frames(&mut self) {
+        let master = self.clock.now();
+        for (slot, src) in self.sources.iter_mut().enumerate() {
+            let Some(src) = src else { continue };
+            match src.decoder.frame_at(master + src.offset) {
+                Ok(Some(frame)) => src.current = Some(Arc::new(frame)),
+                Ok(None) => {} // end of stream: keep last frame
+                Err(e) => self.status = format!("{} decode error: {e}", SLOT_NAMES[slot]),
+            }
         }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.update_frame();
+        self.update_frames();
 
         egui::Panel::top("toolbar").show(root, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Open…").clicked() {
-                    self.open_file();
+                for slot in 0..self.sources.len() {
+                    if ui.button(format!("Open {}…", SLOT_NAMES[slot])).clicked() {
+                        self.open_file(slot);
+                    }
                 }
-                if ui.button("Test pattern").clicked() {
-                    self.load_synthetic();
+                if cfg!(debug_assertions) && ui.button("Test pattern").clicked() {
+                    let slot = self.sources.iter().position(|s| s.is_none()).unwrap_or(0);
+                    self.load_synthetic(slot);
                 }
                 ui.separator();
 
@@ -139,11 +175,12 @@ impl eframe::App for App {
                 if ui.button("⏮").clicked() {
                     self.clock.seek(0.0);
                 }
+                let fps = self.reference_fps();
                 if ui.button("−1f").clicked() {
-                    self.clock.step_frames(-1, self.fps);
+                    self.clock.step_frames(-1, fps);
                 }
                 if ui.button("+1f").clicked() {
-                    self.clock.step_frames(1, self.fps);
+                    self.clock.step_frames(1, fps);
                 }
 
                 ui.separator();
@@ -168,26 +205,66 @@ impl eframe::App for App {
             if resp.changed() {
                 self.clock.seek(pos);
             }
-            ui.label(&self.status);
+            let mut offset_changed = false;
+            ui.horizontal(|ui| {
+                for (slot, src) in self.sources.iter_mut().enumerate() {
+                    let Some(src) = src else { continue };
+                    ui.label(format!("{} offset", SLOT_NAMES[slot]));
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut src.offset)
+                            .speed(0.01)
+                            .fixed_decimals(3)
+                            .suffix(" s"),
+                    );
+                    offset_changed |= resp.changed();
+                    ui.separator();
+                }
+                ui.label(&self.status);
+            });
+            if offset_changed {
+                self.recompute_duration();
+            }
         });
 
         egui::CentralPanel::default().show(root, |ui| {
             let rect = ui.available_rect_before_wrap();
             ui.painter().rect_filled(rect, 0.0, egui::Color32::from_gray(18));
-            if let Some(frame) = &self.current {
-                let rect_aspect = rect.width() / rect.height().max(1.0);
+
+            let loaded: Vec<usize> = self
+                .sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().map(|_| i))
+                .collect();
+            if loaded.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Open videos A and B (or load test patterns) to compare side by side.");
+                });
+                return;
+            }
+
+            // One equal-width pane per loaded source, left to right.
+            const GAP: f32 = 2.0;
+            let cols = loaded.len() as f32;
+            let pane_w = (rect.width() - GAP * (cols - 1.0)) / cols;
+            for (col, &slot) in loaded.iter().enumerate() {
+                let pane = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + col as f32 * (pane_w + GAP), rect.top()),
+                    egui::vec2(pane_w, rect.height()),
+                );
+                let Some(frame) = self.sources[slot].as_ref().and_then(|s| s.current.clone())
+                else {
+                    continue;
+                };
+                let pane_aspect = pane.width() / pane.height().max(1.0);
                 let video_aspect = frame.width as f32 / frame.height.max(1) as f32;
-                let scale = fit_quad_scale(rect_aspect, video_aspect);
+                let scale = fit_quad_scale(pane_aspect, video_aspect);
                 // Always hand the frame over; the compositor skips re-uploading an
                 // already-resident pts, so this is cheap on repeated repaints.
                 ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    VideoCallback::new(0, Some(frame.clone()), scale),
+                    pane,
+                    VideoCallback::new(slot, Some(frame), scale),
                 ));
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Open a video or load the test pattern to begin.");
-                });
             }
         });
 

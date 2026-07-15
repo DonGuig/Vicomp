@@ -18,7 +18,9 @@ struct Uniforms {
     space_709: u32,
 }
 
-/// GPU textures + bind group for one source, sized to that source's frame.
+/// GPU textures, bind group, and uniforms for one source, sized to that source's
+/// frame. Uniforms are per-slot: every pane's `prepare` runs before any `paint`,
+/// so a shared uniform buffer would be clobbered by whichever pane wrote last.
 struct VideoSlot {
     width: u32,
     height: u32,
@@ -26,16 +28,20 @@ struct VideoSlot {
     u: wgpu::Texture,
     v: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    /// Color interpretation of the resident frame, captured at upload.
+    range_full: u32,
+    space_709: u32,
     last_pts: Option<f64>,
 }
 
 /// Long-lived GPU resources, stored in egui's `CallbackResources` type map.
 pub struct CompositorResources {
     pipeline: wgpu::RenderPipeline,
+    uniform_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
     slots: Vec<Option<VideoSlot>>,
 }
 
@@ -129,27 +135,11 @@ impl CompositorResources {
             ..Default::default()
         });
 
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vicomp-uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vicomp-uniform-bg"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-
         Self {
             pipeline,
+            uniform_bgl,
             tex_bgl,
             sampler,
-            uniform_buffer,
-            uniform_bind_group,
             slots: Vec::new(),
         }
     }
@@ -163,7 +153,14 @@ impl CompositorResources {
             None => true,
         };
         if needs_new {
-            self.slots[slot] = Some(VideoSlot::new(device, &self.tex_bgl, &self.sampler, width, height));
+            self.slots[slot] = Some(VideoSlot::new(
+                device,
+                &self.uniform_bgl,
+                &self.tex_bgl,
+                &self.sampler,
+                width,
+                height,
+            ));
         }
     }
 
@@ -181,6 +178,8 @@ impl CompositorResources {
         write_plane(queue, &s.y, &frame.planes[0], frame.strides[0], frame.width, frame.height);
         write_plane(queue, &s.u, &frame.planes[1], frame.strides[1], cw, ch);
         write_plane(queue, &s.v, &frame.planes[2], frame.strides[2], cw, ch);
+        s.range_full = matches!(frame.range, ColorRange::Full) as u32;
+        s.space_709 = matches!(frame.space, ColorSpace::Bt709) as u32;
         s.last_pts = Some(frame.pts);
     }
 }
@@ -188,6 +187,7 @@ impl CompositorResources {
 impl VideoSlot {
     fn new(
         device: &wgpu::Device,
+        uniform_bgl: &wgpu::BindGroupLayout,
         tex_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         width: u32,
@@ -221,7 +221,33 @@ impl VideoSlot {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         });
-        Self { width, height, y, u, v, bind_group, last_pts: None }
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vicomp-uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vicomp-uniform-bg"),
+            layout: uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        Self {
+            width,
+            height,
+            y,
+            u,
+            v,
+            bind_group,
+            uniform_buffer,
+            uniform_bind_group,
+            range_full: 0,
+            space_709: 1,
+            last_pts: None,
+        }
     }
 }
 
@@ -254,7 +280,7 @@ fn write_plane(
 pub struct VideoCallback {
     slot: usize,
     upload: Option<Arc<Frame>>,
-    uniforms: Uniforms,
+    quad_scale: [f32; 2],
 }
 
 impl VideoCallback {
@@ -262,18 +288,7 @@ impl VideoCallback {
     /// frame changed (triggering a texture upload), or `None` to repaint the
     /// resident frame. `quad_scale` letterboxes the video within its rect.
     pub fn new(slot: usize, upload: Option<Arc<Frame>>, quad_scale: [f32; 2]) -> Self {
-        let (range_full, space_709) = match &upload {
-            Some(f) => (
-                matches!(f.range, ColorRange::Full) as u32,
-                matches!(f.space, ColorSpace::Bt709) as u32,
-            ),
-            None => (0, 1),
-        };
-        Self {
-            slot,
-            upload,
-            uniforms: Uniforms { quad_scale, range_full, space_709 },
-        }
+        Self { slot, upload, quad_scale }
     }
 }
 
@@ -290,7 +305,14 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
             if let Some(frame) = &self.upload {
                 res.upload(device, queue, self.slot, frame);
             }
-            queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+            if let Some(Some(slot)) = res.slots.get(self.slot) {
+                let uniforms = Uniforms {
+                    quad_scale: self.quad_scale,
+                    range_full: slot.range_full,
+                    space_709: slot.space_709,
+                };
+                queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            }
         }
         Vec::new()
     }
@@ -304,7 +326,7 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
         let Some(res) = resources.get::<CompositorResources>() else { return };
         let Some(Some(slot)) = res.slots.get(self.slot) else { return };
         render_pass.set_pipeline(&res.pipeline);
-        render_pass.set_bind_group(0, &res.uniform_bind_group, &[]);
+        render_pass.set_bind_group(0, &slot.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, &slot.bind_group, &[]);
         render_pass.draw(0..4, 0..1);
     }
@@ -369,7 +391,11 @@ mod tests {
         res.upload(&device, &queue, 0, &frame);
 
         let uniforms = Uniforms { quad_scale: [1.0, 1.0], range_full: 0, space_709: 1 };
-        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(
+            &res.slots[0].as_ref().unwrap().uniform_buffer,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test-target"),
@@ -409,8 +435,8 @@ mod tests {
                 multiview_mask: None,
             });
             rp.set_pipeline(&res.pipeline);
-            rp.set_bind_group(0, &res.uniform_bind_group, &[]);
             let slot = res.slots[0].as_ref().unwrap();
+            rp.set_bind_group(0, &slot.uniform_bind_group, &[]);
             rp.set_bind_group(1, &slot.bind_group, &[]);
             rp.draw(0..4, 0..1);
         }
