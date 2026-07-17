@@ -358,53 +358,79 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(root, |ui| {
             let rect = ui.available_rect_before_wrap();
-            ui.painter().rect_filled(rect, 0.0, egui::Color32::from_gray(18));
+            // The gap between panes shows through in this lighter gray, so the two
+            // zones read as separate even before anything is loaded.
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::from_gray(45));
 
-            let loaded: Vec<usize> = self
-                .sources
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.as_ref().map(|_| i))
-                .collect();
-            if loaded.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Open videos A and B (or load test patterns) to compare side by side.");
-                });
-                return;
-            }
-
-            // One equal-width pane per loaded source, left to right.
-            const GAP: f32 = 2.0;
-            let cols = loaded.len() as f32;
-            let pane_w = (rect.width() - GAP * (cols - 1.0)) / cols;
-            let pane_at = |col: usize| {
+            // Two fixed zones, A left and B right, regardless of what's loaded.
+            // The divider gap only exists while a slot is still empty; once both
+            // videos are in, the panes sit flush so no line cuts between them.
+            let gap: f32 = if self.sources.iter().all(|s| s.is_some()) { 0.0 } else { 2.0 };
+            let cols = self.sources.len() as f32;
+            let pane_w = (rect.width() - gap * (cols - 1.0)) / cols;
+            let pane_at = |slot: usize| {
                 egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + col as f32 * (pane_w + GAP), rect.top()),
+                    egui::pos2(rect.left() + slot as f32 * (pane_w + gap), rect.top()),
                     egui::vec2(pane_w, rect.height()),
                 )
             };
-            // Hovering any pane reveals the info bar on every pane, so both
-            // sources can be compared at a glance.
-            let show_info = (0..loaded.len()).any(|col| ui.rect_contains_pointer(pane_at(col)));
-            for (col, &slot) in loaded.iter().enumerate() {
-                let pane = pane_at(col);
-                let Some(frame) = self.sources[slot].as_ref().and_then(|s| s.current.clone())
-                else {
-                    continue;
-                };
+            // The letterboxed rect the picture actually occupies inside its pane,
+            // sized from the stream dimensions (valid even with no frame on screen).
+            let video_rect_at = |slot: usize| -> Option<egui::Rect> {
+                let src = self.sources[slot].as_ref()?;
+                let info = src.decoder.info();
+                let pane = pane_at(slot);
                 let pane_aspect = pane.width() / pane.height().max(1.0);
-                let video_aspect = frame.width as f32 / frame.height.max(1) as f32;
+                let video_aspect = info.width as f32 / info.height.max(1) as f32;
                 let scale = fit_quad_scale(pane_aspect, video_aspect);
-                // Always hand the frame over; the compositor skips re-uploading an
-                // already-resident pts, so this is cheap on repeated repaints.
-                ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
-                    pane,
-                    VideoCallback::new(slot, Some(frame), scale),
-                ));
+                Some(egui::Rect::from_center_size(
+                    pane.center(),
+                    egui::vec2(pane.width() * scale[0], pane.height() * scale[1]),
+                ))
+            };
+            // Hovering any video picture (not the letterbox around it) reveals the
+            // info bar on every pane, so both sources can be compared at a glance.
+            let show_info = (0..self.sources.len())
+                .any(|slot| video_rect_at(slot).is_some_and(|r| ui.rect_contains_pointer(r)));
+            for slot in 0..self.sources.len() {
+                let pane = pane_at(slot);
+                ui.painter().rect_filled(pane, 0.0, egui::Color32::from_gray(15));
+                if self.sources[slot].is_none() {
+                    ui.painter().text(
+                        pane.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Open {}… to load a video here", SLOT_NAMES[slot]),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        egui::Color32::from_gray(110),
+                    );
+                    continue;
+                }
+                let src = self.sources[slot].as_ref().unwrap();
+                let info = src.decoder.info();
+                // Geometry comes from the stream dimensions, so the info bar stays
+                // anchored where the picture sits even when no frame is on screen.
+                let pane_aspect = pane.width() / pane.height().max(1.0);
+                let video_aspect = info.width as f32 / info.height.max(1) as f32;
+                let scale = fit_quad_scale(pane_aspect, video_aspect);
+                if let Some(frame) = src.current.clone() {
+                    // Always hand the frame over; the compositor skips re-uploading an
+                    // already-resident pts, so this is cheap on repeated repaints.
+                    ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
+                        pane,
+                        VideoCallback::new(slot, Some(frame), scale),
+                    ));
+                } else {
+                    // The current timeline position falls outside this source.
+                    ui.painter().text(
+                        pane.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Video out of bounds",
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        egui::Color32::from_gray(150),
+                    );
+                }
 
                 if show_info {
-                    let src = self.sources[slot].as_ref().unwrap();
-                    let info = src.decoder.info();
                     let fps = if (info.fps - info.fps.round()).abs() < 1e-3 {
                         format!("{:.0}", info.fps)
                     } else {
