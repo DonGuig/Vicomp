@@ -377,11 +377,17 @@ impl eframe::App for App {
             const GAP: f32 = 2.0;
             let cols = loaded.len() as f32;
             let pane_w = (rect.width() - GAP * (cols - 1.0)) / cols;
-            for (col, &slot) in loaded.iter().enumerate() {
-                let pane = egui::Rect::from_min_size(
+            let pane_at = |col: usize| {
+                egui::Rect::from_min_size(
                     egui::pos2(rect.left() + col as f32 * (pane_w + GAP), rect.top()),
                     egui::vec2(pane_w, rect.height()),
-                );
+                )
+            };
+            // Hovering any pane reveals the info bar on every pane, so both
+            // sources can be compared at a glance.
+            let show_info = (0..loaded.len()).any(|col| ui.rect_contains_pointer(pane_at(col)));
+            for (col, &slot) in loaded.iter().enumerate() {
+                let pane = pane_at(col);
                 let Some(frame) = self.sources[slot].as_ref().and_then(|s| s.current.clone())
                 else {
                     continue;
@@ -396,12 +402,21 @@ impl eframe::App for App {
                     VideoCallback::new(slot, Some(frame), scale),
                 ));
 
-                if ui.rect_contains_pointer(pane) {
+                if show_info {
                     let src = self.sources[slot].as_ref().unwrap();
                     let info = src.decoder.info();
+                    let fps = if (info.fps - info.fps.round()).abs() < 1e-3 {
+                        format!("{:.0}", info.fps)
+                    } else {
+                        format!("{:.3}", info.fps)
+                    };
                     let text = format!(
-                        "{}  —  {}×{} @ {:.3}fps  {}  {:.1}s",
-                        src.name, info.width, info.height, info.fps, info.codec, info.duration
+                        "{}  —  {}×{} @ {fps}fps  {}  {}",
+                        src.name,
+                        info.width,
+                        info.height,
+                        info.codec,
+                        format_timecode(info.duration, true)
                     );
                     // Anchor the bar to the displayed image, not the pane, so it
                     // hugs the picture even when letterboxed.
