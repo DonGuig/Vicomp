@@ -14,6 +14,42 @@ use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
 
+/// Format seconds as `mm:ss.ms`, or `HH:mm:ss.ms` when `with_hours` is set.
+fn format_timecode(seconds: f64, with_hours: bool) -> String {
+    let total_ms = (seconds.max(0.0) * 1000.0).round() as i64;
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let s = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let m = total_mins % 60;
+    let h = total_mins / 60;
+    if with_hours {
+        format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{m:02}:{s:02}.{ms:03}")
+    }
+}
+
+/// Parse `ss`, `mm:ss`, or `HH:mm:ss` timecodes (seconds may carry a
+/// fractional part) back into seconds. Returns `None` for anything else.
+fn parse_timecode(text: &str) -> Option<f64> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(parts.len());
+    for part in &parts {
+        fields.push(part.trim().parse::<f64>().ok()?);
+    }
+    let seconds = match fields.as_slice() {
+        [s] => *s,
+        [m, s] => m * 60.0 + s,
+        [h, m, s] => h * 3600.0 + m * 60.0 + s,
+        _ => return None,
+    };
+    seconds.is_finite().then_some(seconds.max(0.0))
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -29,6 +65,8 @@ fn main() -> eframe::Result {
 /// alignment offset on the master timeline (see `PlaybackClock::source_pts`).
 struct Source {
     decoder: Box<dyn Decoder>,
+    /// Display name for the hover overlay: file name, or "Test pattern".
+    name: String,
     current: Option<Arc<Frame>>,
     offset: Seconds,
     /// Value shown in the offset drag control. Applied to `offset` only when the
@@ -48,6 +86,9 @@ struct App {
     master_shift: Seconds,
     tools: Option<FfmpegTools>,
     status: String,
+    /// Text buffer for the editable timecode box. Synced from the clock every
+    /// frame except while the box has keyboard focus, so typing isn't clobbered.
+    time_edit: String,
 }
 
 impl App {
@@ -77,6 +118,7 @@ impl App {
             master_shift: 0.0,
             tools,
             status,
+            time_edit: String::new(),
         }
     }
 
@@ -87,7 +129,7 @@ impl App {
         } else {
             SyntheticDecoder::new(960, 720, 25.0, 60.0)
         };
-        self.set_source(slot, Box::new(dec));
+        self.set_source(slot, Box::new(dec), "Test pattern".to_string());
         self.status = format!("{}: synthetic test pattern", SLOT_NAMES[slot]);
     }
 
@@ -104,14 +146,12 @@ impl App {
         };
         match FfmpegCliDecoder::open(tools, &path) {
             Ok(dec) => {
-                let info = dec.info().clone();
-                self.status = format!(
-                    "{}: {}  —  {}×{} @ {:.3}fps  {}  {:.1}s",
-                    SLOT_NAMES[slot],
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-                    info.width, info.height, info.fps, info.codec, info.duration
-                );
-                self.set_source(slot, Box::new(dec));
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("?")
+                    .to_string();
+                self.set_source(slot, Box::new(dec), name);
             }
             Err(e) => self.status = format!("Open {} failed: {e}", SLOT_NAMES[slot]),
         }
@@ -119,8 +159,9 @@ impl App {
 
     /// Install a decoder into `slot`. Keeps the clock position, so loading B
     /// doesn't restart A. Starts playback, so opening a video immediately plays it.
-    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>) {
-        self.sources[slot] = Some(Source { decoder, current: None, offset: 0.0, offset_edit: 0.0 });
+    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>, name: String) {
+        self.sources[slot] =
+            Some(Source { decoder, name, current: None, offset: 0.0, offset_edit: 0.0 });
         self.recompute_duration();
         self.clock.play();
     }
@@ -221,19 +262,74 @@ impl eframe::App for App {
                     self.clock.set_rate(rate);
                 }
             });
+
+            let dur = self.clock.duration().max(1e-6);
+            let with_hours = dur >= 3600.0;
+
+            // A nested `ui.horizontal` (which is what `Slider` and this whole row
+            // use) always starts flush against the left edge of its parent — egui
+            // only knows its width *after* laying it out, so wrapping it in
+            // `vertical_centered` can't recenter it. Instead, size everything up
+            // front and center by hand with a leading `add_space`.
+            const SLIDER_WIDTH: f32 = 400.0;
+            let time_font = egui::TextStyle::Monospace.resolve(ui.style());
+            // Widest timecode ever shown ("HH:mm:ss.ms"); a touch of padding for
+            // the text edit's own inner margin so digits don't touch the frame.
+            let time_box_width = ui.ctx().fonts_mut(|f| {
+                f.layout_no_wrap("00:00:00.000".to_string(), time_font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            }) + 10.0;
+            let spacing = ui.spacing().item_spacing.x;
+            let content_width = time_box_width + SLIDER_WIDTH + time_box_width + 2.0 * spacing;
+            let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
+
+            let time_edit_id = egui::Id::new("timecode_edit");
+            let editing = ui.memory(|m| m.has_focus(time_edit_id));
+            if !editing {
+                self.time_edit = format_timecode(self.clock.now(), with_hours);
+            }
+
+            let mut pos = self.clock.now();
+            let mut seek_to = None;
+            let row_height = ui.spacing().interact_size.y;
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+
+                let edit_resp = ui.add_sized(
+                    [time_box_width, row_height],
+                    egui::TextEdit::singleline(&mut self.time_edit)
+                        .id(time_edit_id)
+                        .font(egui::TextStyle::Monospace),
+                );
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(t) = parse_timecode(&self.time_edit) {
+                        seek_to = Some(t.clamp(0.0, dur));
+                    }
+                }
+
+                ui.spacing_mut().slider_width = SLIDER_WIDTH;
+                let resp = ui.add(
+                    egui::Slider::new(&mut pos, 0.0..=dur)
+                        .show_value(false)
+                        .handle_shape(egui::style::HandleShape::Circle)
+                        .trailing_fill(true),
+                );
+                if resp.changed() {
+                    seek_to = Some(pos);
+                }
+
+                ui.add_sized(
+                    [time_box_width, row_height],
+                    egui::Label::new(egui::RichText::new(format_timecode(dur, with_hours)).font(time_font)),
+                );
+            });
+            if let Some(t) = seek_to {
+                self.clock.seek(t);
+            }
         });
 
         egui::Panel::bottom("transport").show(root, |ui| {
-            let dur = self.clock.duration().max(1e-6);
-            let mut pos = self.clock.now();
-            let resp = ui.add(
-                egui::Slider::new(&mut pos, 0.0..=dur)
-                    .show_value(false)
-                    .text(format!("{:>7.2}s / {:.2}s", self.clock.now(), dur)),
-            );
-            if resp.changed() {
-                self.clock.seek(pos);
-            }
             let mut offset_changed = false;
             ui.horizontal(|ui| {
                 for (slot, src) in self.sources.iter_mut().enumerate() {
@@ -299,6 +395,36 @@ impl eframe::App for App {
                     pane,
                     VideoCallback::new(slot, Some(frame), scale),
                 ));
+
+                if ui.rect_contains_pointer(pane) {
+                    let src = self.sources[slot].as_ref().unwrap();
+                    let info = src.decoder.info();
+                    let text = format!(
+                        "{}  —  {}×{} @ {:.3}fps  {}  {:.1}s",
+                        src.name, info.width, info.height, info.fps, info.codec, info.duration
+                    );
+                    // Anchor the bar to the displayed image, not the pane, so it
+                    // hugs the picture even when letterboxed.
+                    let video_rect = egui::Rect::from_center_size(
+                        pane.center(),
+                        egui::vec2(pane.width() * scale[0], pane.height() * scale[1]),
+                    );
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let bar_h = ui.ctx().fonts_mut(|f| f.row_height(&font)) + 8.0;
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(video_rect.left(), video_rect.bottom() - bar_h),
+                        video_rect.right_bottom(),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(160));
+                    ui.painter().text(
+                        bar.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        font,
+                        egui::Color32::WHITE,
+                    );
+                }
             }
         });
 
