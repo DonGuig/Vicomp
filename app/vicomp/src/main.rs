@@ -1,6 +1,6 @@
 //! Vicomp — side-by-side video comparison. Phase 1 (first slice): open up to two
-//! videos (via a user-supplied ffmpeg) or synthetic test patterns and play them
-//! side by side, synchronized by the master clock with a per-source time offset.
+//! videos (via a user-supplied ffmpeg) and play them side by side, synchronized
+//! by the master clock with a per-source time offset.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use eframe::egui;
 use vicomp_core::{PlaybackClock, Seconds};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
-use vicomp_decode::{Decoder, Frame, SyntheticDecoder};
+use vicomp_decode::{Decoder, Frame};
 use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
@@ -65,7 +65,7 @@ fn main() -> eframe::Result {
 /// alignment offset on the master timeline (see `PlaybackClock::source_pts`).
 struct Source {
     decoder: Box<dyn Decoder>,
-    /// Display name for the hover overlay: file name, or "Test pattern".
+    /// Display name for the hover overlay (the opened file's name).
     name: String,
     current: Option<Arc<Frame>>,
     offset: Seconds,
@@ -109,7 +109,7 @@ impl App {
         let tools = FfmpegTools::locate();
         let status = match &tools {
             Some(t) => format!("ffmpeg: {}", t.ffmpeg.display()),
-            None => "ffmpeg not found on PATH — only the test pattern is available".to_string(),
+            None => "ffmpeg not found on PATH — cannot open videos".to_string(),
         };
 
         Self {
@@ -120,17 +120,6 @@ impl App {
             status,
             time_edit: String::new(),
         }
-    }
-
-    fn load_synthetic(&mut self, slot: usize) {
-        // Slightly different geometry per slot so A and B are distinguishable.
-        let dec = if slot == 0 {
-            SyntheticDecoder::new(1280, 720, 25.0, 60.0)
-        } else {
-            SyntheticDecoder::new(960, 720, 25.0, 60.0)
-        };
-        self.set_source(slot, Box::new(dec), "Test pattern".to_string());
-        self.status = format!("{}: synthetic test pattern", SLOT_NAMES[slot]);
     }
 
     fn open_file(&mut self, slot: usize) {
@@ -231,10 +220,6 @@ impl eframe::App for App {
                     if ui.button(format!("Open {}…", SLOT_NAMES[slot])).clicked() {
                         self.open_file(slot);
                     }
-                }
-                if cfg!(debug_assertions) && ui.button("Test pattern").clicked() {
-                    let slot = self.sources.iter().position(|s| s.is_none()).unwrap_or(0);
-                    self.load_synthetic(slot);
                 }
                 ui.separator();
 
