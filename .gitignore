@@ -13,3 +13,8 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Bundled third-party binaries (downloaded manually, not committed — see
+# app/vicomp/vendor/mediainfo/README.md)
+/app/vicomp/vendor/mediainfo/macos/*
+/app/vicomp/vendor/mediainfo/windows/*

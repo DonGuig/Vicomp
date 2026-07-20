@@ -112,7 +112,7 @@ impl App {
             .insert(resources);
 
         let tools = FfmpegTools::locate();
-        let prober = default_prober(tools.as_ref());
+        let prober = default_prober();
         let status = match &tools {
             Some(t) => format!("ffmpeg: {}", t.ffmpeg.display()),
             None => "ffmpeg not found on PATH — cannot open videos".to_string(),

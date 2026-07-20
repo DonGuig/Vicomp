@@ -2,16 +2,11 @@
 //!
 //! Reading a file's metadata (dimensions, fps, codec, colour, timecode…) does not
 //! require the machinery that *decodes* its frames, so it gets its own abstraction.
-//! [`Prober`] backends are interchangeable:
-//!
-//! * [`MediaInfoProber`] — shells out to a bundled `mediainfo` binary and parses its
-//!   JSON. This is the primary path: MediaInfo is permissively licensed (so we can
-//!   ship it), needs no decode, and covers broad/pro formats (MXF, ProRes-in-MOV)
-//!   plus full colour characteristics.
-//! * [`FfmpegProber`] — a fallback that reuses the `ffmpeg -i` parse, used only when
-//!   `mediainfo` is unavailable but the user has supplied `ffmpeg`.
-//!
-//! [`default_prober`] resolves the tier at runtime: MediaInfo first, ffmpeg second.
+//! [`MediaInfoProber`] is the only backend: it shells out to a `mediainfo` binary
+//! (bundled with the app) and parses its JSON. MediaInfo is permissively licensed
+//! (so we can ship it), needs no decode, and covers broad/pro formats (MXF,
+//! ProRes-in-MOV) plus full colour characteristics — there's no fallback tier to
+//! maintain since the bundled binary is expected to always be present.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,7 +14,6 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 use vicomp_core::{ScanType, VideoInfo};
 
-use crate::ffmpeg_cli::FfmpegTools;
 use crate::DecodeError;
 
 /// Reads a media file's metadata without decoding it. Implementations shell out to
@@ -28,14 +22,10 @@ pub trait Prober: Send {
     fn probe(&self, media: &Path) -> Result<VideoInfo, DecodeError>;
 }
 
-/// Resolve the best available prober: MediaInfo if present (preferred), otherwise an
-/// ffmpeg-based fallback when `ffmpeg` tools were located. Returns `None` when neither
-/// is available.
-pub fn default_prober(ffmpeg: Option<&FfmpegTools>) -> Option<Box<dyn Prober>> {
-    if let Some(mi) = MediaInfoProber::locate() {
-        return Some(Box::new(mi));
-    }
-    ffmpeg.map(|t| Box::new(FfmpegProber::new(t.clone())) as Box<dyn Prober>)
+/// Resolve the metadata prober: MediaInfo, if found. Returns `None` when it isn't
+/// (e.g. the bundled binary is missing during development).
+pub fn default_prober() -> Option<Box<dyn Prober>> {
+    MediaInfoProber::locate().map(|mi| Box::new(mi) as Box<dyn Prober>)
 }
 
 /// Probes metadata via the `mediainfo` CLI (`--Output=JSON`).
@@ -46,15 +36,54 @@ pub struct MediaInfoProber {
     pub bin: PathBuf,
 }
 
+/// Binary name for the bundled copy, per platform (Windows keeps the `.exe`
+/// extension; the vendor folder and a packaged build both use this name).
+#[cfg(windows)]
+const BUNDLED_NAME: &str = "mediainfo.exe";
+#[cfg(not(windows))]
+const BUNDLED_NAME: &str = "mediainfo";
+
 impl MediaInfoProber {
-    /// Find `mediainfo` on `PATH`.
+    /// Find `mediainfo`, preferring the copy bundled with the app over one on
+    /// `PATH`: first next to the running executable (where a packaged build
+    /// places it), then — debug builds only — the `vendor/` folder in this
+    /// repo, so `cargo run` picks it up without any packaging step.
     pub fn locate() -> Option<Self> {
+        if let Some(bin) = Self::bundled_next_to_exe() {
+            return Some(Self { bin });
+        }
+        if let Some(bin) = Self::bundled_in_vendor_dir() {
+            return Some(Self { bin });
+        }
         Some(Self { bin: crate::which("mediainfo")? })
     }
 
     /// Use an explicit `mediainfo` path (e.g. the copy bundled in the app package).
     pub fn from_path(bin: impl Into<PathBuf>) -> Self {
         Self { bin: bin.into() }
+    }
+
+    fn bundled_next_to_exe() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let candidate = exe.parent()?.join(BUNDLED_NAME);
+        candidate.is_file().then_some(candidate)
+    }
+
+    #[cfg(debug_assertions)]
+    fn bundled_in_vendor_dir() -> Option<PathBuf> {
+        let platform_dir = if cfg!(windows) { "windows" } else { "macos" };
+        // CARGO_MANIFEST_DIR is .../crates/vicomp-decode; the vendor folder lives
+        // under app/vicomp at the workspace root, two levels up.
+        let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/vicomp/vendor/mediainfo")
+            .join(platform_dir)
+            .join(BUNDLED_NAME);
+        candidate.is_file().then_some(candidate)
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn bundled_in_vendor_dir() -> Option<PathBuf> {
+        None
     }
 }
 
@@ -72,25 +101,6 @@ impl Prober for MediaInfoProber {
         parse_mediainfo_json(&json).ok_or_else(|| {
             DecodeError::Open(format!("no video track in mediainfo output for {}", media.display()))
         })
-    }
-}
-
-/// Probes metadata by reusing the `ffmpeg -i` diagnostics parser. Fallback for when
-/// `mediainfo` is unavailable; yields only the fields ffmpeg's text output exposes.
-#[derive(Debug, Clone)]
-pub struct FfmpegProber {
-    tools: FfmpegTools,
-}
-
-impl FfmpegProber {
-    pub fn new(tools: FfmpegTools) -> Self {
-        Self { tools }
-    }
-}
-
-impl Prober for FfmpegProber {
-    fn probe(&self, media: &Path) -> Result<VideoInfo, DecodeError> {
-        crate::ffmpeg_cli::probe(&self.tools, media)
     }
 }
 

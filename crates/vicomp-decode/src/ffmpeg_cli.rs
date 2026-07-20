@@ -1,8 +1,10 @@
 //! Decode via a **user-supplied** `ffmpeg` binary by piping raw `yuv420p` frames
 //! from its stdout. This backend links no FFmpeg code and ships no FFmpeg binary —
 //! it just executes whatever `ffmpeg` the user has installed, which is the core
-//! of Vicomp's licensing posture. Probing also goes through `ffmpeg` alone (by
-//! parsing its `-i` diagnostics) so `ffmpeg` is the only external tool required.
+//! of Vicomp's licensing posture. Opening a stream first parses `ffmpeg -i`'s
+//! diagnostics (below) to learn the frame geometry needed to size the raw pipe;
+//! this is unrelated to [`crate::probe`], which uses MediaInfo for the metadata
+//! shown in the UI.
 //!
 //! Frame addressing: sequential reads advance one frame at a time; a jump forward
 //! within a short window is served by reading forward, while a backward jump or a
@@ -40,7 +42,9 @@ impl FfmpegTools {
 }
 
 /// Probe a media file's first video stream by parsing `ffmpeg -i` diagnostics.
-pub fn probe(tools: &FfmpegTools, media: &Path) -> Result<VideoInfo, DecodeError> {
+/// Used internally by [`FfmpegCliDecoder::open`] to size the raw decode pipe —
+/// not part of the app-facing metadata path (see [`crate::probe`]).
+fn probe(tools: &FfmpegTools, media: &Path) -> Result<VideoInfo, DecodeError> {
     // `-i` with no output makes ffmpeg print stream info then exit non-zero;
     // that non-zero status is expected, so we parse stderr regardless.
     let output = Command::new(&tools.ffmpeg)
