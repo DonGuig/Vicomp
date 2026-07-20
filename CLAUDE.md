@@ -1,0 +1,63 @@
+# Vicomp
+
+Native side-by-side video **comparison** tool: open up to two videos, play them
+synchronized on a master clock with per-source time offsets, and compare frame-accurately.
+Built in Rust on **egui + wgpu** (via `eframe`).
+
+## Workspace layout
+
+Cargo workspace (`edition = 2021`, no pinned toolchain). Crates, in dependency order:
+
+- **`crates/vicomp-core`** — Pure playback model: master clock, timeline, session/source
+  data, and `VideoInfo` metadata. **Deliberately dependency-free** and exhaustively
+  unit-tested; keep it that way (no third-party crates here).
+- **`crates/vicomp-decode`** — Frame decoding and metadata probing, behind two traits:
+  - `Decoder` — produces CPU-side `Frame`s. Backend: `FfmpegCliDecoder` pipes raw
+    `yuv420p` from a **user-supplied** `ffmpeg` (no bundled FFmpeg, for licensing).
+    `SyntheticDecoder` is a dependency-free test pattern.
+  - `Prober` (`probe.rs`) — reads metadata without decoding. `MediaInfoProber` shells
+    out to `mediainfo --Output=JSON` (primary); `FfmpegProber` is the fallback.
+    `default_prober()` resolves MediaInfo-first, ffmpeg-second.
+- **`crates/vicomp-render`** — GPU compositor (wgpu): uploads YUV planes, converts to
+  RGB in a fragment shader, composites per view mode via an egui paint callback.
+- **`crates/vicomp-audio`** — Audio output (cpal), slaved to the master clock.
+  **Currently a stub.**
+- **`app/vicomp`** — The `eframe` desktop app tying it together (`default-run = "vicomp"`).
+
+## Commands
+
+```bash
+cargo build                 # build everything
+cargo test                  # run all unit + integration tests
+cargo clippy                # lint (keep it warning-clean for new code)
+cargo run                   # launch the app (default-run = vicomp)
+```
+
+The decode integration test needs real inputs and **skips (passes) when unset**:
+
+```bash
+VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture
+```
+
+External tools: `ffmpeg` (decode) and `mediainfo` (metadata) are expected on `PATH`
+in dev — neither is bundled here. Metadata probing degrades gracefully when `mediainfo`
+is absent (falls back to ffmpeg).
+
+## Working style
+
+- **Check in frequently before acting.** Before implementing something non-trivial —
+  a new approach, an architectural choice, a change touching multiple files, anything
+  with more than one reasonable option — briefly describe how I intend to do it and ask
+  whether that's okay, rather than just proceeding. When in doubt, ask.
+
+## Conventions & settled decisions
+
+- **`vicomp-core` has zero third-party dependencies.** Don't add any.
+- **No bundled/linked FFmpeg** — Vicomp executes the user's own `ffmpeg`. This is the
+  core licensing posture; don't introduce an FFmpeg dependency.
+- Rendering pipeline (yuv420p over the pipe → shader YUV→RGB → custom wgpu compositor)
+  and the MediaInfo-CLI metadata backend are **settled** — don't reopen without cause.
+- Timeline stretches with per-source offsets, which is **incompatible with honoring a
+  file's own timecode**; `VideoInfo.timecode_start` is captured but not shown in the GUI.
+- Target platforms: **macOS + Windows** (Linux postponed).
+- Match surrounding code style: dense explanatory comments on the *why*, not the *what*.
