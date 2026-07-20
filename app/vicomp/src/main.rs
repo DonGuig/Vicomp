@@ -94,6 +94,11 @@ struct App {
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
     time_edit: String,
+    /// Last known pointer position, kept across frames because a native file
+    /// drop can land in a frame where the OS has already stopped reporting
+    /// pointer motion — without this we'd have no way to tell which pane it
+    /// fell on.
+    last_pointer_pos: Option<egui::Pos2>,
 }
 
 impl App {
@@ -126,6 +131,7 @@ impl App {
             prober,
             status,
             time_edit: String::new(),
+            last_pointer_pos: None,
         }
     }
 
@@ -136,6 +142,12 @@ impl App {
         else {
             return;
         };
+        self.load_path(slot, path);
+    }
+
+    /// Shared by the file dialog and drag-and-drop: decode-open `path` and
+    /// install it into `slot`, replacing whatever was there before.
+    fn load_path(&mut self, slot: usize, path: std::path::PathBuf) {
         let Some(tools) = self.tools.clone() else {
             self.status = "Cannot open: ffmpeg not found on PATH".to_string();
             return;
@@ -247,13 +259,6 @@ impl eframe::App for App {
 
         egui::Panel::top("toolbar").show(root, |ui| {
             ui.horizontal(|ui| {
-                for slot in 0..self.sources.len() {
-                    if ui.button(format!("Open {}…", SLOT_NAMES[slot])).clicked() {
-                        self.open_file(slot);
-                    }
-                }
-                ui.separator();
-
                 let playing = self.clock.is_playing();
                 if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
                     self.clock.toggle();
@@ -408,17 +413,71 @@ impl eframe::App for App {
             // info bar on every pane, so both sources can be compared at a glance.
             let show_info = (0..self.sources.len())
                 .any(|slot| video_rect_at(slot).is_some_and(|r| ui.rect_contains_pointer(r)));
+
+            // Drag-and-drop: egui's dropped/hovered file events carry no position,
+            // so track the pointer ourselves and keep the last known spot — by the
+            // time a drop lands, some platforms have already stopped reporting
+            // pointer motion for the frame.
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                self.last_pointer_pos = Some(p);
+            }
+            let dragging_files = ui.input(|i| !i.raw.hovered_files.is_empty());
+            let dropped_path = ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
+            let drop_target = self
+                .last_pointer_pos
+                .and_then(|p| (0..self.sources.len()).find(|&s| pane_at(s).contains(p)));
+            if let (Some(path), Some(slot)) = (dropped_path, drop_target) {
+                self.load_path(slot, path);
+            }
+
             for slot in 0..self.sources.len() {
                 let pane = pane_at(slot);
                 ui.painter().rect_filled(pane, 0.0, egui::Color32::from_gray(15));
+                let drop_hover = dragging_files && drop_target == Some(slot);
                 if self.sources[slot].is_none() {
-                    ui.painter().text(
-                        pane.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("Open {}… to load a video here", SLOT_NAMES[slot]),
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        egui::Color32::from_gray(110),
+                    // Sober, muted-blue "Open Video…" button, sized well above the
+                    // rest of the UI's buttons so it reads as the primary way in.
+                    // Painted by hand rather than via `egui::Button`: the fill needs
+                    // to switch between a transparent and a solid blue depending on
+                    // hover, which the button widget's single static `.fill()` can't
+                    // express — we need the hover state before we know what to paint.
+                    let button_rect = egui::Rect::from_center_size(pane.center(), egui::vec2(112.0, 29.0));
+                    let id = ui.id().with(("open_video_button", slot));
+                    let resp = ui.interact(button_rect, id, egui::Sense::click());
+                    let blue = egui::Color32::from_rgb(48, 78, 102);
+                    let fill = if resp.hovered() {
+                        blue
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(48, 78, 102, 110)
+                    };
+                    ui.painter().rect_filled(button_rect, 6.0, fill);
+                    ui.painter().rect_stroke(
+                        button_rect,
+                        6.0,
+                        egui::Stroke::new(1.0, blue),
+                        egui::StrokeKind::Inside,
                     );
+                    ui.painter().text(
+                        button_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Open Video…",
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::from_gray(235),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.open_file(slot);
+                    }
+                    if drop_hover {
+                        ui.painter().rect_stroke(
+                            pane.shrink(3.0),
+                            4.0,
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 170, 210)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     continue;
                 }
                 let src = self.sources[slot].as_ref().unwrap();
@@ -428,6 +487,13 @@ impl eframe::App for App {
                 let pane_aspect = pane.width() / pane.height().max(1.0);
                 let video_aspect = info.width as f32 / info.height.max(1) as f32;
                 let scale = fit_quad_scale(pane_aspect, video_aspect);
+                // The letterboxed rect the picture actually occupies inside its
+                // pane; anchors the info bar, the hover button, and the drop
+                // highlight to the picture itself rather than the pane.
+                let video_rect = egui::Rect::from_center_size(
+                    pane.center(),
+                    egui::vec2(pane.width() * scale[0], pane.height() * scale[1]),
+                );
                 if let Some(frame) = src.current.clone() {
                     // Always hand the frame over; the compositor skips re-uploading an
                     // already-resident pts, so this is cheap on repeated repaints.
@@ -443,6 +509,52 @@ impl eframe::App for App {
                         "Video out of bounds",
                         egui::TextStyle::Body.resolve(ui.style()),
                         egui::Color32::from_gray(150),
+                    );
+                }
+
+                // Small, sober "replace" button in the corner, shown only while
+                // hovering this pane's picture — the loaded-slot counterpart to the
+                // big empty-slot button, without competing with it visually.
+                // Deferred: `src` still borrows `self.sources[slot]` below, so the
+                // actual `open_file` call happens once that borrow ends.
+                let mut replace_clicked = false;
+                if ui.rect_contains_pointer(video_rect) {
+                    let margin = 8.0;
+                    let btn_rect = egui::Rect::from_min_size(
+                        video_rect.left_top() + egui::vec2(margin, margin),
+                        egui::vec2(96.0, 24.0),
+                    );
+                    let resp = ui.put(
+                        btn_rect,
+                        egui::Button::new(
+                            egui::RichText::new("Open Video…")
+                                .size(11.0)
+                                .color(egui::Color32::from_gray(230)),
+                        )
+                        .fill(egui::Color32::from_black_alpha(130))
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(4.0),
+                    );
+                    // Solid white outline on hover only, so the button reads as
+                    // "sober" at rest and gives clear feedback when it's live.
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(
+                            btn_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.clicked() {
+                        replace_clicked = true;
+                    }
+                }
+                if drop_hover {
+                    ui.painter().rect_stroke(
+                        video_rect,
+                        4.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 170, 210)),
+                        egui::StrokeKind::Inside,
                     );
                 }
 
@@ -467,12 +579,6 @@ impl eframe::App for App {
                         meta.codec,
                         format_timecode(meta.duration, true)
                     );
-                    // Anchor the bar to the displayed image, not the pane, so it
-                    // hugs the picture even when letterboxed.
-                    let video_rect = egui::Rect::from_center_size(
-                        pane.center(),
-                        egui::vec2(pane.width() * scale[0], pane.height() * scale[1]),
-                    );
                     let font = egui::TextStyle::Small.resolve(ui.style());
                     let bar_h = ui.ctx().fonts_mut(|f| f.row_height(&font)) + 8.0;
                     let bar = egui::Rect::from_min_max(
@@ -488,6 +594,9 @@ impl eframe::App for App {
                         font,
                         egui::Color32::WHITE,
                     );
+                }
+                if replace_clicked {
+                    self.open_file(slot);
                 }
             }
         });
