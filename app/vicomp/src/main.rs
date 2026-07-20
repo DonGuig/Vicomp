@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use vicomp_core::{PlaybackClock, Seconds};
+use vicomp_core::{PlaybackClock, Seconds, VideoInfo};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
-use vicomp_decode::{Decoder, Frame};
+use vicomp_decode::{default_prober, Decoder, Frame, Prober};
 use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
@@ -65,6 +65,9 @@ fn main() -> eframe::Result {
 /// alignment offset on the master timeline (see `PlaybackClock::source_pts`).
 struct Source {
     decoder: Box<dyn Decoder>,
+    /// Rich metadata from the prober (MediaInfo), for the info overlay. Distinct
+    /// from `decoder.info()`, which carries only the decode-critical geometry.
+    info: VideoInfo,
     /// Display name for the hover overlay (the opened file's name).
     name: String,
     current: Option<Arc<Frame>>,
@@ -85,6 +88,8 @@ struct App {
     /// lead-in instead of stretching the timeline. See `recompute_duration`.
     master_shift: Seconds,
     tools: Option<FfmpegTools>,
+    /// Metadata prober (MediaInfo, else ffmpeg fallback), resolved once at startup.
+    prober: Option<Box<dyn Prober>>,
     status: String,
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
@@ -107,6 +112,7 @@ impl App {
             .insert(resources);
 
         let tools = FfmpegTools::locate();
+        let prober = default_prober(tools.as_ref());
         let status = match &tools {
             Some(t) => format!("ffmpeg: {}", t.ffmpeg.display()),
             None => "ffmpeg not found on PATH — cannot open videos".to_string(),
@@ -117,6 +123,7 @@ impl App {
             sources: [None, None],
             master_shift: 0.0,
             tools,
+            prober,
             status,
             time_edit: String::new(),
         }
@@ -140,7 +147,31 @@ impl App {
                     .and_then(|n| n.to_str())
                     .unwrap_or("?")
                     .to_string();
-                self.set_source(slot, Box::new(dec), name);
+                // Metadata comes from the prober (MediaInfo); fall back to the
+                // decoder's own decode-geometry info when no prober is available or
+                // the probe fails, so the info bar always has valid numbers.
+                let info = self
+                    .prober
+                    .as_ref()
+                    .and_then(|p| p.probe(&path).ok())
+                    .map(|mut info| {
+                        // Keep decode-truth geometry authoritative if MediaInfo left
+                        // any decode-critical field unknown (e.g. VFR with no fps).
+                        let d = dec.info();
+                        if info.width == 0 || info.height == 0 {
+                            info.width = d.width;
+                            info.height = d.height;
+                        }
+                        if info.fps <= 0.0 {
+                            info.fps = d.fps;
+                        }
+                        if info.duration <= 0.0 {
+                            info.duration = d.duration;
+                        }
+                        info
+                    })
+                    .unwrap_or_else(|| dec.info().clone());
+                self.set_source(slot, Box::new(dec), info, name);
             }
             Err(e) => self.status = format!("Open {} failed: {e}", SLOT_NAMES[slot]),
         }
@@ -148,9 +179,9 @@ impl App {
 
     /// Install a decoder into `slot`. Keeps the clock position, so loading B
     /// doesn't restart A. Starts playback, so opening a video immediately plays it.
-    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>, name: String) {
+    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>, info: VideoInfo, name: String) {
         self.sources[slot] =
-            Some(Source { decoder, name, current: None, offset: 0.0, offset_edit: 0.0 });
+            Some(Source { decoder, info, name, current: None, offset: 0.0, offset_edit: 0.0 });
         self.recompute_duration();
         self.clock.play();
     }
@@ -416,18 +447,25 @@ impl eframe::App for App {
                 }
 
                 if show_info {
-                    let fps = if (info.fps - info.fps.round()).abs() < 1e-3 {
-                        format!("{:.0}", info.fps)
+                    // Displayed metadata comes from the prober (MediaInfo), which is
+                    // richer than the decoder's decode-geometry info.
+                    let meta = &src.info;
+                    let fps = if (meta.fps - meta.fps.round()).abs() < 1e-3 {
+                        format!("{:.0}", meta.fps)
                     } else {
-                        format!("{:.3}", info.fps)
+                        format!("{:.3}", meta.fps)
                     };
+                    let depth = meta
+                        .bit_depth
+                        .map(|b| format!("  {b}-bit"))
+                        .unwrap_or_default();
                     let text = format!(
-                        "{}  —  {}×{} @ {fps}fps  {}  {}",
+                        "{}  —  {}×{} @ {fps}fps  {}{depth}  {}",
                         src.name,
-                        info.width,
-                        info.height,
-                        info.codec,
-                        format_timecode(info.duration, true)
+                        meta.width,
+                        meta.height,
+                        meta.codec,
+                        format_timecode(meta.duration, true)
                     );
                     // Anchor the bar to the displayed image, not the pane, so it
                     // hugs the picture even when letterboxed.

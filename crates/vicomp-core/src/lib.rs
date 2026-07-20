@@ -15,6 +15,10 @@ use std::path::PathBuf;
 pub struct SourceId(pub u32);
 
 /// Metadata describing a source's video stream, discovered on load.
+///
+/// The first five fields are decode-critical and always populated. The rest are
+/// richer reference metadata that a metadata prober (e.g. MediaInfo) fills in;
+/// they are `Option`al because coverage varies by source and by prober backend.
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
     pub width: u32,
@@ -23,6 +27,61 @@ pub struct VideoInfo {
     pub duration: Seconds,
     /// Human-readable codec name (e.g. "prores", "h264"), for UI + backend choice.
     pub codec: String,
+    /// Container/wrapper format (e.g. "MPEG-4", "Matroska", "MXF").
+    pub container: Option<String>,
+    /// Bits per component (e.g. 8, 10, 12).
+    pub bit_depth: Option<u32>,
+    /// Chroma subsampling as reported, e.g. "4:2:0", "4:2:2", "4:4:4".
+    pub chroma_subsampling: Option<String>,
+    /// Progressive vs. interlaced scan, when known.
+    pub scan_type: Option<ScanType>,
+    /// Colour characteristics (primaries / transfer / matrix / range).
+    pub color: ColorInfo,
+    /// The file's starting timecode, e.g. "01:00:00:00", when it carries one.
+    ///
+    /// Parsed and stored, but deliberately **not** surfaced in the GUI: Vicomp's
+    /// timeline stretches with the per-source offsets the user applies, which is
+    /// fundamentally incompatible with honoring each file's own timecode origin.
+    /// Kept here so the data is available if that ever changes.
+    pub timecode_start: Option<String>,
+}
+
+impl VideoInfo {
+    /// Construct with only the decode-critical fields; reference metadata unset.
+    /// Used by decoders and tests that don't run a full metadata prober.
+    pub fn basic(width: u32, height: u32, fps: f64, duration: Seconds, codec: impl Into<String>) -> Self {
+        Self {
+            width,
+            height,
+            fps,
+            duration,
+            codec: codec.into(),
+            container: None,
+            bit_depth: None,
+            chroma_subsampling: None,
+            scan_type: None,
+            color: ColorInfo::default(),
+            timecode_start: None,
+        }
+    }
+}
+
+/// Progressive vs. interlaced scan type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanType {
+    Progressive,
+    Interlaced,
+}
+
+/// Colour characteristics as reported by the source, stored verbatim (e.g.
+/// "BT.709", "SMPTE 170M", "Limited") so nothing is lost to enum mapping.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub primaries: Option<String>,
+    pub transfer: Option<String>,
+    pub matrix: Option<String>,
+    /// Signal range, typically "Limited" or "Full".
+    pub range: Option<String>,
 }
 
 /// One video loaded into the comparison, plus its per-source alignment controls.
@@ -148,13 +207,7 @@ mod tests {
     fn duration_accounts_for_offsets() {
         let mut s = Session::new();
         let a = s.add_source("/a.mov");
-        s.source_mut(a).unwrap().info = Some(VideoInfo {
-            width: 1920,
-            height: 1080,
-            fps: 25.0,
-            duration: 10.0,
-            codec: "h264".into(),
-        });
+        s.source_mut(a).unwrap().info = Some(VideoInfo::basic(1920, 1080, 25.0, 10.0, "h264"));
         // Offsetting the source earlier by 2s extends the timeline end to 12s.
         s.source_mut(a).unwrap().offset = -2.0;
         s.recompute_duration();

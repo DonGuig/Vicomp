@@ -30,36 +30,13 @@ pub struct FfmpegTools {
 impl FfmpegTools {
     /// Find `ffmpeg` on `PATH`.
     pub fn locate() -> Option<Self> {
-        Some(Self { ffmpeg: which("ffmpeg")? })
+        Some(Self { ffmpeg: crate::which("ffmpeg")? })
     }
 
     /// Use an explicit `ffmpeg` path (e.g. one the user set in preferences).
     pub fn from_ffmpeg(ffmpeg: impl Into<PathBuf>) -> Self {
         Self { ffmpeg: ffmpeg.into() }
     }
-}
-
-/// Locate an executable on `PATH` (cross-platform, honoring `PATHEXT` on Windows).
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
-            .split(';')
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        vec![String::new()]
-    };
-    for dir in std::env::split_paths(&path) {
-        for ext in &exts {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 /// Probe a media file's first video stream by parsing `ffmpeg -i` diagnostics.
@@ -135,7 +112,7 @@ fn parse_ffmpeg_info(stderr: &str) -> Option<VideoInfo> {
     if width == 0 || height == 0 || fps <= 0.0 {
         return None;
     }
-    Some(VideoInfo { width, height, fps, duration, codec })
+    Some(VideoInfo::basic(width, height, fps, duration, codec))
 }
 
 /// Find the number immediately preceding a labeled token such as "fps" or

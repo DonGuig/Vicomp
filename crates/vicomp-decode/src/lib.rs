@@ -14,10 +14,38 @@
 
 mod frame;
 pub mod ffmpeg_cli;
+pub mod probe;
 
 pub use frame::{ColorRange, ColorSpace, Frame, PixelFormat};
+pub use probe::{default_prober, MediaInfoProber, Prober};
+
+use std::path::PathBuf;
 
 use vicomp_core::{Seconds, VideoInfo};
+
+/// Locate an executable on `PATH` (cross-platform, honoring `PATHEXT` on Windows).
+/// Shared by the decode and probe backends, which each shell out to a CLI tool.
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+            .split(';')
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path) {
+        for ext in &exts {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
 
 /// A source of decoded video frames, addressed by presentation time.
 ///
@@ -84,13 +112,7 @@ pub struct SyntheticDecoder {
 impl SyntheticDecoder {
     pub fn new(width: u32, height: u32, fps: f64, duration: Seconds) -> Self {
         Self {
-            info: VideoInfo {
-                width,
-                height,
-                fps,
-                duration,
-                codec: "synthetic".into(),
-            },
+            info: VideoInfo::basic(width, height, fps, duration, "synthetic"),
         }
     }
 }
