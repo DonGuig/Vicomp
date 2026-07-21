@@ -195,8 +195,10 @@ struct App {
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
     time_edit: String,
-    /// Per-slot toggle for the expanded detail row under the hover info bar.
-    info_expanded: [bool; 2],
+    /// Toggle for the expanded detail row under the hover info bar — shared
+    /// across all slots, so expanding one video's bar expands every other
+    /// loaded video's bar too (they're being compared, after all).
+    info_expanded: bool,
     /// Per-slot toggle for the floating offset-settings popup opened by the
     /// gear button in the video pane's top-right corner.
     settings_open: [bool; 2],
@@ -242,7 +244,7 @@ impl App {
             prober,
             status,
             time_edit: String::new(),
-            info_expanded: [false, false],
+            info_expanded: false,
             settings_open: [false, false],
             offset_unit: [OffsetUnit::Seconds, OffsetUnit::Seconds],
             view_mode: ViewMode::default(),
@@ -1097,23 +1099,34 @@ impl eframe::App for App {
                     .collect();
                     let detail_text = (!detail_parts.is_empty()).then(|| detail_parts.join("   •   "));
 
-                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let mut font = egui::TextStyle::Small.resolve(ui.style());
+                    font.size += 2.0;
                     let line_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
                     let v_pad = 8.0_f32; // total breathing room at the block's top and bottom edges
-                    let can_expand = detail_text.is_some();
-                    let expanded = can_expand && self.info_expanded[slot];
+                    let can_expand_full = detail_text.is_some();
                     let arrow_w = 20.0_f32;
-
-                    // Hide the whole bar rather than let its text overflow or get
-                    // clipped when `anchor` is too narrow to hold it — this is what
-                    // happens to the losing side once the split divider is dragged
-                    // close to an edge.
                     let text_pad = 8.0_f32; // horizontal breathing room, both sides
-                    let text_w = ui
-                        .ctx()
-                        .fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE).size().x);
-                    let needed_w = text_w + text_pad + if can_expand { arrow_w } else { 0.0 };
-                    let fits = needed_w <= anchor.width();
+                    let measure = |s: &str| {
+                        ui.ctx()
+                            .fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x)
+                    };
+
+                    // Two fallbacks as `anchor` narrows — this is what happens to
+                    // the losing side once the split divider is dragged close to
+                    // an edge: first drop the expand arrow and trim down to just
+                    // the file name, then hide the bar entirely once even that
+                    // doesn't fit.
+                    let full_needed_w = measure(&text) + text_pad + if can_expand_full { arrow_w } else { 0.0 };
+                    let name_needed_w = measure(&src.name) + text_pad;
+                    let (display_text, can_expand) = if full_needed_w <= anchor.width() {
+                        (text.as_str(), can_expand_full)
+                    } else if name_needed_w <= anchor.width() {
+                        (src.name.as_str(), false)
+                    } else {
+                        ("", false)
+                    };
+                    let fits = !display_text.is_empty();
+                    let expanded = can_expand && self.info_expanded;
 
                     if fits {
                         // One panel, bottom-anchored to `anchor` (the picture itself in
@@ -1144,7 +1157,7 @@ impl eframe::App for App {
                         ui.painter().text(
                             text_area.center(),
                             egui::Align2::CENTER_CENTER,
-                            text,
+                            display_text,
                             font.clone(),
                             egui::Color32::WHITE,
                         );
@@ -1208,7 +1221,7 @@ impl eframe::App for App {
                     self.open_file(slot);
                 }
                 if toggle_expanded {
-                    self.info_expanded[slot] ^= true;
+                    self.info_expanded ^= true;
                 }
                 if toggle_settings {
                     self.settings_open[slot] ^= true;
