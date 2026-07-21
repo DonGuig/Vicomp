@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use vicomp_core::{PlaybackClock, Seconds, VideoInfo};
+use vicomp_core::{PlaybackClock, Seconds, VideoInfo, ViewMode};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
 use vicomp_decode::{default_prober, Decoder, Frame, Prober};
 use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
@@ -97,6 +97,40 @@ enum OffsetUnit {
     Frames,
 }
 
+/// Every selectable layout mode, in the order shown in the toolbar dropdown.
+/// Adding a mode later is one array entry plus one `paint_view_mode_icon` arm.
+const VIEW_MODES: [(ViewMode, &str); 2] =
+    [(ViewMode::SideBySide, "Side by side"), (ViewMode::Split, "Split")];
+
+/// Small wireframe icon representing a `ViewMode`, centered within `rect`.
+/// Shared by the toolbar button's closed face and each dropdown row, so the
+/// two stay visually identical and a future mode only needs one new arm.
+fn paint_view_mode_icon(painter: &egui::Painter, rect: egui::Rect, mode: ViewMode) {
+    let icon = egui::Rect::from_center_size(
+        rect.center(),
+        egui::vec2(rect.width().min(22.0), rect.height().min(14.0)),
+    );
+    let stroke = egui::Stroke::new(1.2, egui::Color32::from_gray(230));
+    match mode {
+        ViewMode::SideBySide => {
+            let gap = 3.0;
+            let half_w = (icon.width() - gap) / 2.0;
+            let left = egui::Rect::from_min_size(icon.left_top(), egui::vec2(half_w, icon.height()));
+            let right = egui::Rect::from_min_size(
+                icon.left_top() + egui::vec2(half_w + gap, 0.0),
+                egui::vec2(half_w, icon.height()),
+            );
+            painter.rect_stroke(left, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(right, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        ViewMode::Split => {
+            painter.rect_stroke(icon, 1.0, stroke, egui::StrokeKind::Inside);
+            let x = icon.left() + icon.width() * 0.6;
+            painter.line_segment([egui::pos2(x, icon.top()), egui::pos2(x, icon.bottom())], stroke);
+        }
+    }
+}
+
 /// Parse `ss`, `mm:ss`, or `HH:mm:ss` timecodes (seconds may carry a
 /// fractional part) back into seconds. Returns `None` for anything else.
 fn parse_timecode(text: &str) -> Option<f64> {
@@ -168,6 +202,14 @@ struct App {
     settings_open: [bool; 2],
     /// Per-slot display unit for that popup's offset control.
     offset_unit: [OffsetUnit; 2],
+    /// Layout mode for the video area: side-by-side panes or an overlaid,
+    /// divider-revealed split. See `ViewMode`.
+    view_mode: ViewMode,
+    /// Divider position in `0.0..=1.0` across the video canvas width, used
+    /// only in `ViewMode::Split`.
+    split: f32,
+    /// Whether the toolbar's view-mode dropdown is open.
+    view_mode_menu_open: bool,
 }
 
 impl App {
@@ -203,6 +245,9 @@ impl App {
             info_expanded: [false, false],
             settings_open: [false, false],
             offset_unit: [OffsetUnit::Seconds, OffsetUnit::Seconds],
+            view_mode: ViewMode::default(),
+            split: 0.5,
+            view_mode_menu_open: false,
         }
     }
 
@@ -356,96 +401,233 @@ impl eframe::App for App {
         self.update_frames();
 
         egui::Panel::top("toolbar").show(root, |ui| {
+            const VIEW_BTN_WIDTH: f32 = 40.0;
+            let row_h = ui.spacing().interact_size.y;
+            let total_h = row_h * 2.0 + ui.spacing().item_spacing.y;
+
             ui.horizontal(|ui| {
-                let playing = self.clock.is_playing();
-                if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
-                    self.clock.toggle();
-                }
-                if ui.button("⏮").clicked() {
-                    self.clock.seek(0.0);
-                }
-                let fps = self.reference_fps();
-                if ui.button("−1f").clicked() {
-                    self.clock.step_frames(-1, fps);
-                }
-                if ui.button("+1f").clicked() {
-                    self.clock.step_frames(1, fps);
-                }
-
-                ui.separator();
-                let mut rate = self.clock.rate();
-                if ui
-                    .add(egui::Slider::new(&mut rate, 0.1..=4.0).text("speed").fixed_decimals(2))
-                    .changed()
-                {
-                    self.clock.set_rate(rate);
-                }
-            });
-
-            let dur = self.clock.duration().max(1e-6);
-            let with_hours = dur >= 3600.0;
-
-            // A nested `ui.horizontal` (which is what `Slider` and this whole row
-            // use) always starts flush against the left edge of its parent — egui
-            // only knows its width *after* laying it out, so wrapping it in
-            // `vertical_centered` can't recenter it. Instead, size everything up
-            // front and center by hand with a leading `add_space`.
-            const SLIDER_WIDTH: f32 = 400.0;
-            let time_font = egui::TextStyle::Monospace.resolve(ui.style());
-            // Widest timecode ever shown ("HH:mm:ss.ms"); a touch of padding for
-            // the text edit's own inner margin so digits don't touch the frame.
-            let time_box_width = ui.ctx().fonts_mut(|f| {
-                f.layout_no_wrap("00:00:00.000".to_string(), time_font.clone(), egui::Color32::WHITE)
-                    .size()
-                    .x
-            }) + 10.0;
-            let spacing = ui.spacing().item_spacing.x;
-            let content_width = time_box_width + SLIDER_WIDTH + time_box_width + 2.0 * spacing;
-            let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
-
-            let time_edit_id = egui::Id::new("timecode_edit");
-            let editing = ui.memory(|m| m.has_focus(time_edit_id));
-            if !editing {
-                self.time_edit = format_timecode(self.clock.now(), with_hours);
-            }
-
-            let mut pos = self.clock.now();
-            let mut seek_to = None;
-            let row_height = ui.spacing().interact_size.y;
-            ui.horizontal(|ui| {
-                ui.add_space(pad);
-
-                let edit_resp = ui.add_sized(
-                    [time_box_width, row_height],
-                    egui::TextEdit::singleline(&mut self.time_edit)
-                        .id(time_edit_id)
-                        .font(egui::TextStyle::Monospace),
+                // View-mode button: left column, spanning the full height of the
+                // two rows to its right (both the transport row and the seek row).
+                let btn_resp = ui.add_sized(
+                    [VIEW_BTN_WIDTH, total_h],
+                    egui::Button::new("")
+                        .fill(egui::Color32::from_black_alpha(130))
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(4.0),
                 );
-                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Some(t) = parse_timecode(&self.time_edit) {
-                        seek_to = Some(t.clamp(0.0, dur));
+                paint_view_mode_icon(ui.painter(), btn_resp.rect, self.view_mode);
+                if btn_resp.hovered() {
+                    ui.painter().rect_stroke(
+                        btn_resp.rect,
+                        4.0,
+                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if btn_resp.clicked() {
+                    self.view_mode_menu_open ^= true;
+                }
+                if self.view_mode_menu_open {
+                    // A real `Area` (not a hand-painted overlay like the gear
+                    // popup) is required here: the gear popup lives inside the
+                    // last-drawn `CentralPanel`, so it's naturally on top, but
+                    // this menu is anchored from the *first*-drawn top panel —
+                    // without a dedicated foreground layer, the central panel's
+                    // video content would paint over it.
+                    let area_resp = egui::Area::new(egui::Id::new("view_mode_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(btn_resp.rect.left_bottom() + egui::vec2(0.0, 4.0))
+                        .show(ui.ctx(), |ui| {
+                            let menu_row_h = 24.0;
+                            let menu_size = egui::vec2(140.0, menu_row_h * VIEW_MODES.len() as f32);
+                            let (menu_rect, _) = ui.allocate_exact_size(menu_size, egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(menu_rect, 4.0, egui::Color32::from_black_alpha(230));
+                            ui.painter().rect_stroke(
+                                menu_rect,
+                                4.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                                egui::StrokeKind::Inside,
+                            );
+                            for (i, (mode, label)) in VIEW_MODES.iter().enumerate() {
+                                let row_rect = egui::Rect::from_min_size(
+                                    menu_rect.left_top() + egui::vec2(0.0, i as f32 * menu_row_h),
+                                    egui::vec2(menu_rect.width(), menu_row_h),
+                                );
+                                let resp =
+                                    ui.interact(row_rect, ui.id().with(("view_mode_row", i)), egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(row_rect, 0.0, egui::Color32::from_gray(55));
+                                }
+                                let icon_rect = egui::Rect::from_min_size(
+                                    row_rect.left_top() + egui::vec2(8.0, (menu_row_h - 14.0) / 2.0),
+                                    egui::vec2(26.0, 14.0),
+                                );
+                                paint_view_mode_icon(ui.painter(), icon_rect, *mode);
+                                ui.painter().text(
+                                    row_rect.left_center() + egui::vec2(42.0, 0.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    *label,
+                                    egui::TextStyle::Body.resolve(ui.style()),
+                                    egui::Color32::from_gray(230),
+                                );
+                                if resp.clicked() {
+                                    self.view_mode = *mode;
+                                    self.view_mode_menu_open = false;
+                                }
+                            }
+                        });
+                    // Unlike the gear button's settings popup (which only ever
+                    // closes via its own toggle), this dropdown also folds back
+                    // in on a click anywhere else — the button and the menu
+                    // itself are exempted so opening/selecting don't immediately
+                    // re-close it on the same click.
+                    let clicked_outside = ui.input(|i| i.pointer.any_click())
+                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+                            !btn_resp.rect.contains(pos) && !area_resp.response.rect.contains(pos)
+                        });
+                    if clicked_outside {
+                        self.view_mode_menu_open = false;
                     }
                 }
 
-                ui.spacing_mut().slider_width = SLIDER_WIDTH;
-                let resp = ui.add(
-                    egui::Slider::new(&mut pos, 0.0..=dur)
-                        .show_value(false)
-                        .handle_shape(egui::style::HandleShape::Circle)
-                        .trailing_fill(true),
-                );
-                if resp.changed() {
-                    seek_to = Some(pos);
-                }
+                ui.vertical(|ui| {
+                    // Same manual-centering technique as the seek row below: a nested
+                    // `ui.horizontal` always starts flush against the left edge, so the
+                    // only way to center it is to precompute its total width up front
+                    // and prepend a leading `add_space`. Centering now resolves against
+                    // this `ui.vertical`'s width (panel width minus the view-mode
+                    // button's column), not the whole panel.
+                    const SPEED_SLIDER_WIDTH: f32 = 120.0;
+                    let btn_font = egui::TextStyle::Button.resolve(ui.style());
+                    let btn_pad = ui.spacing().button_padding.x * 2.0;
+                    let text_w = |s: &str| {
+                        ui.ctx().fonts_mut(|f| {
+                            f.layout_no_wrap(s.to_string(), btn_font.clone(), egui::Color32::WHITE).size().x
+                        })
+                    };
+                    let play_w = text_w("⏸").max(text_w("▶")) + btn_pad;
+                    let restart_w = text_w("⏮") + btn_pad;
+                    let back_w = text_w("−1f") + btn_pad;
+                    let fwd_w = text_w("+1f") + btn_pad;
+                    // fixed_decimals(2) over the 0.1..=4.0 range keeps the value text a
+                    // constant width, so this estimate doesn't jitter as speed changes.
+                    let body_font = egui::TextStyle::Body.resolve(ui.style());
+                    let body_w = |s: &str| {
+                        ui.ctx().fonts_mut(|f| {
+                            f.layout_no_wrap(s.to_string(), body_font.clone(), egui::Color32::WHITE).size().x
+                        })
+                    };
+                    let value_w = body_w("0.00");
+                    let label_w = body_w("speed");
+                    const SEPARATOR_WIDTH: f32 = 6.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let content_width = play_w
+                        + restart_w
+                        + back_w
+                        + fwd_w
+                        + SEPARATOR_WIDTH
+                        + SPEED_SLIDER_WIDTH
+                        + value_w
+                        + label_w
+                        + spacing * 7.0;
+                    let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
 
-                ui.add_sized(
-                    [time_box_width, row_height],
-                    egui::Label::new(egui::RichText::new(format_timecode(dur, with_hours)).font(time_font)),
-                );
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+
+                        let playing = self.clock.is_playing();
+                        if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
+                            self.clock.toggle();
+                        }
+                        if ui.button("⏮").clicked() {
+                            self.clock.seek(0.0);
+                        }
+                        let fps = self.reference_fps();
+                        if ui.button("−1f").clicked() {
+                            self.clock.step_frames(-1, fps);
+                        }
+                        if ui.button("+1f").clicked() {
+                            self.clock.step_frames(1, fps);
+                        }
+
+                        ui.separator();
+                        ui.spacing_mut().slider_width = SPEED_SLIDER_WIDTH;
+                        let mut rate = self.clock.rate();
+                        if ui
+                            .add(egui::Slider::new(&mut rate, 0.1..=4.0).text("speed").fixed_decimals(2))
+                            .changed()
+                        {
+                            self.clock.set_rate(rate);
+                        }
+                    });
+
+                    let dur = self.clock.duration().max(1e-6);
+                    let with_hours = dur >= 3600.0;
+
+                    // A nested `ui.horizontal` (which is what `Slider` and this whole row
+                    // use) always starts flush against the left edge of its parent — egui
+                    // only knows its width *after* laying it out, so wrapping it in
+                    // `vertical_centered` can't recenter it. Instead, size everything up
+                    // front and center by hand with a leading `add_space`.
+                    const SLIDER_WIDTH: f32 = 400.0;
+                    let time_font = egui::TextStyle::Monospace.resolve(ui.style());
+                    // Widest timecode ever shown ("HH:mm:ss.ms"); a touch of padding for
+                    // the text edit's own inner margin so digits don't touch the frame.
+                    let time_box_width = ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap("00:00:00.000".to_string(), time_font.clone(), egui::Color32::WHITE)
+                            .size()
+                            .x
+                    }) + 10.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let content_width = time_box_width + SLIDER_WIDTH + time_box_width + 2.0 * spacing;
+                    let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
+
+                    let time_edit_id = egui::Id::new("timecode_edit");
+                    let editing = ui.memory(|m| m.has_focus(time_edit_id));
+                    if !editing {
+                        self.time_edit = format_timecode(self.clock.now(), with_hours);
+                    }
+
+                    let mut pos = self.clock.now();
+                    let mut seek_to = None;
+                    let row_height = ui.spacing().interact_size.y;
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+
+                        let edit_resp = ui.add_sized(
+                            [time_box_width, row_height],
+                            egui::TextEdit::singleline(&mut self.time_edit)
+                                .id(time_edit_id)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Some(t) = parse_timecode(&self.time_edit) {
+                                seek_to = Some(t.clamp(0.0, dur));
+                            }
+                        }
+
+                        ui.spacing_mut().slider_width = SLIDER_WIDTH;
+                        let resp = ui.add(
+                            egui::Slider::new(&mut pos, 0.0..=dur)
+                                .show_value(false)
+                                .handle_shape(egui::style::HandleShape::Circle)
+                                .trailing_fill(true),
+                        );
+                        if resp.changed() {
+                            seek_to = Some(pos);
+                        }
+
+                        ui.add_sized(
+                            [time_box_width, row_height],
+                            egui::Label::new(egui::RichText::new(format_timecode(dur, with_hours)).font(time_font)),
+                        );
+                    });
+                    if let Some(t) = seek_to {
+                        self.clock.seek(t);
+                    }
+                });
             });
-            if let Some(t) = seek_to {
-                self.clock.seek(t);
-            }
         });
 
         egui::Panel::bottom("transport").show(root, |ui| {
@@ -460,36 +642,84 @@ impl eframe::App for App {
             // zones read as separate even before anything is loaded.
             ui.painter().rect_filled(rect, 0.0, egui::Color32::from_gray(45));
 
+            // Copied out so the closures below borrow this local instead of
+            // `self` — `pane_at` is called once per slot on every iteration of
+            // the loop further down, interleaved with `&mut self` calls (opening
+            // files, committing offset edits); capturing `self.view_mode`
+            // directly would keep an immutable borrow of `self` alive across
+            // those and fail to compile.
+            let view_mode = self.view_mode;
+
             // Two fixed zones, A left and B right, regardless of what's loaded.
             // The divider gap only exists while a slot is still empty; once both
             // videos are in, the panes sit flush so no line cuts between them.
-            let gap: f32 = if self.sources.iter().all(|s| s.is_some()) { 0.0 } else { 2.0 };
-            let cols = self.sources.len() as f32;
-            let pane_w = (rect.width() - gap * (cols - 1.0)) / cols;
-            let pane_at = |slot: usize| {
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + slot as f32 * (pane_w + gap), rect.top()),
-                    egui::vec2(pane_w, rect.height()),
-                )
+            // In `Split` mode there's no gap concept — the two zones are a plain
+            // left/right split of the shared canvas at the drag divider.
+            let gap: f32 = if view_mode == ViewMode::SideBySide && !self.sources.iter().all(|s| s.is_some()) {
+                2.0
+            } else {
+                0.0
             };
-            // The letterboxed rect the picture actually occupies inside its pane,
-            // sized from the stream dimensions (valid even with no frame on screen).
+            let cols = self.sources.len() as f32;
+            let side_by_side_pane_w = (rect.width() - gap * (cols - 1.0)) / cols;
+            let split_x = rect.left() + rect.width() * self.split;
+            // `pane_at` is an *interaction* region: it drives hover-gating for the
+            // replace/gear buttons and info bar, drop-target hit-testing, and the
+            // empty-slot "Open Video…" button placement — in `SideBySide` that
+            // coincides with the visual pane; in `Split` it's just the half of the
+            // shared canvas on this slot's side of the divider.
+            let pane_at = |slot: usize| match view_mode {
+                ViewMode::SideBySide => egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + slot as f32 * (side_by_side_pane_w + gap), rect.top()),
+                    egui::vec2(side_by_side_pane_w, rect.height()),
+                ),
+                ViewMode::Split => {
+                    if slot == 0 {
+                        egui::Rect::from_min_max(rect.left_top(), egui::pos2(split_x, rect.bottom()))
+                    } else {
+                        egui::Rect::from_min_max(egui::pos2(split_x, rect.top()), rect.right_bottom())
+                    }
+                }
+            };
+            // The letterboxed rect the picture actually occupies, sized from the
+            // stream dimensions (valid even with no frame on screen). In
+            // `SideBySide` this fits within the slot's own pane; in `Split` both
+            // slots fit against the *shared full canvas*, so they're overlaid at
+            // the same geometry and only differ in which half of them is visible.
+            // Only used before the main loop (for `show_info` below) — the loop
+            // itself recomputes this inline, since holding onto this closure
+            // (it borrows `self.sources`) across the loop would conflict with
+            // the `&mut self` calls in there, same as `pane_at` above.
             let video_rect_at = |slot: usize| -> Option<egui::Rect> {
                 let src = self.sources[slot].as_ref()?;
                 let info = src.decoder.info();
-                let pane = pane_at(slot);
-                let pane_aspect = pane.width() / pane.height().max(1.0);
+                let fit_within = match view_mode {
+                    ViewMode::SideBySide => pane_at(slot),
+                    ViewMode::Split => rect,
+                };
+                let fit_aspect = fit_within.width() / fit_within.height().max(1.0);
                 let video_aspect = info.width as f32 / info.height.max(1) as f32;
-                let scale = fit_quad_scale(pane_aspect, video_aspect);
+                let scale = fit_quad_scale(fit_aspect, video_aspect);
                 Some(egui::Rect::from_center_size(
-                    pane.center(),
-                    egui::vec2(pane.width() * scale[0], pane.height() * scale[1]),
+                    fit_within.center(),
+                    egui::vec2(fit_within.width() * scale[0], fit_within.height() * scale[1]),
                 ))
+            };
+            // Region used to anchor and hover-gate the replace/gear buttons and
+            // the info overlay: the picture itself in `SideBySide` (unchanged),
+            // but the slot's own half in `Split` — anchoring those to the shared
+            // full-canvas `video_rect_at` there would land both slots' UI on top
+            // of each other. Same "only used before the loop" caveat as above.
+            let hover_rect_at = |slot: usize| -> Option<egui::Rect> {
+                match view_mode {
+                    ViewMode::SideBySide => video_rect_at(slot),
+                    ViewMode::Split => Some(pane_at(slot)),
+                }
             };
             // Hovering any video picture (not the letterbox around it) reveals the
             // info bar on every pane, so both sources can be compared at a glance.
             let show_info = (0..self.sources.len())
-                .any(|slot| video_rect_at(slot).is_some_and(|r| ui.rect_contains_pointer(r)));
+                .any(|slot| hover_rect_at(slot).is_some_and(|r| ui.rect_contains_pointer(r)));
 
             // Drag-and-drop: winit discards the cursor position during an OS-level
             // file drag on both platforms (see `cursor_pos`), so egui's own pointer
@@ -516,45 +746,69 @@ impl eframe::App for App {
                 self.load_path(slot, path);
             }
 
+            // Split-mode divider drag: handled before the per-slot loop (rather
+            // than after, alongside the line's painting) so `dragging_divider`
+            // is known in time to hide that loop's video overlays while it's
+            // in progress — otherwise they'd fight the divider for attention
+            // right as the user is trying to compare the two halves.
+            let dragging_divider = view_mode == ViewMode::Split && {
+                let x = rect.left() + rect.width() * self.split;
+                let drag_rect =
+                    egui::Rect::from_min_size(egui::pos2(x - 5.0, rect.top()), egui::vec2(10.0, rect.height()));
+                let resp = ui.interact(drag_rect, ui.id().with("split_divider"), egui::Sense::drag());
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if resp.dragged() {
+                    self.split = (self.split + resp.drag_delta().x / rect.width().max(1.0)).clamp(0.05, 0.95);
+                }
+                resp.dragged()
+            };
+
             for slot in 0..self.sources.len() {
                 let pane = pane_at(slot);
                 ui.painter().rect_filled(pane, 0.0, egui::Color32::from_gray(15));
                 let drop_hover = dragging_files && drop_target == Some(slot);
                 if self.sources[slot].is_none() {
-                    // Sober, muted-blue "Open Video…" button, sized well above the
-                    // rest of the UI's buttons so it reads as the primary way in.
-                    // Painted by hand rather than via `egui::Button`: the fill needs
-                    // to switch between a transparent and a solid blue depending on
-                    // hover, which the button widget's single static `.fill()` can't
-                    // express — we need the hover state before we know what to paint.
-                    let button_rect = egui::Rect::from_center_size(pane.center(), egui::vec2(112.0, 29.0));
-                    let id = ui.id().with(("open_video_button", slot));
-                    let resp = ui.interact(button_rect, id, egui::Sense::click());
-                    let blue = egui::Color32::from_rgb(48, 78, 102);
-                    let fill = if resp.hovered() {
-                        blue
-                    } else {
-                        egui::Color32::from_rgba_unmultiplied(48, 78, 102, 110)
-                    };
-                    ui.painter().rect_filled(button_rect, 6.0, fill);
-                    ui.painter().rect_stroke(
-                        button_rect,
-                        6.0,
-                        egui::Stroke::new(1.0, blue),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        button_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Open Video…",
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::from_gray(235),
-                    );
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        self.open_file(slot);
+                    // Hidden while the split divider is being dragged, along with
+                    // the replace/gear/info overlays below, so nothing competes
+                    // with the video for attention mid-drag.
+                    if !dragging_divider {
+                        // Sober, muted-blue "Open Video…" button, sized well above the
+                        // rest of the UI's buttons so it reads as the primary way in.
+                        // Painted by hand rather than via `egui::Button`: the fill needs
+                        // to switch between a transparent and a solid blue depending on
+                        // hover, which the button widget's single static `.fill()` can't
+                        // express — we need the hover state before we know what to paint.
+                        let button_rect = egui::Rect::from_center_size(pane.center(), egui::vec2(112.0, 29.0));
+                        let id = ui.id().with(("open_video_button", slot));
+                        let resp = ui.interact(button_rect, id, egui::Sense::click());
+                        let blue = egui::Color32::from_rgb(48, 78, 102);
+                        let fill = if resp.hovered() {
+                            blue
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(48, 78, 102, 110)
+                        };
+                        ui.painter().rect_filled(button_rect, 6.0, fill);
+                        ui.painter().rect_stroke(
+                            button_rect,
+                            6.0,
+                            egui::Stroke::new(1.0, blue),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            button_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Open Video…",
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::from_gray(235),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            self.open_file(slot);
+                        }
                     }
                     if drop_hover {
                         ui.painter().rect_filled(
@@ -569,23 +823,51 @@ impl eframe::App for App {
                 let info = src.decoder.info();
                 // Geometry comes from the stream dimensions, so the info bar stays
                 // anchored where the picture sits even when no frame is on screen.
-                let pane_aspect = pane.width() / pane.height().max(1.0);
+                // Fit is against the slot's own pane in `SideBySide`; in `Split`
+                // both slots fit against the shared full canvas so they overlay
+                // at identical geometry (see `video_rect_at` above).
+                let fit_within = match view_mode {
+                    ViewMode::SideBySide => pane,
+                    ViewMode::Split => rect,
+                };
+                let fit_aspect = fit_within.width() / fit_within.height().max(1.0);
                 let video_aspect = info.width as f32 / info.height.max(1) as f32;
-                let scale = fit_quad_scale(pane_aspect, video_aspect);
-                // The letterboxed rect the picture actually occupies inside its
-                // pane; anchors the info bar, the hover button, and the drop
-                // highlight to the picture itself rather than the pane.
-                let video_rect = egui::Rect::from_center_size(
-                    pane.center(),
-                    egui::vec2(pane.width() * scale[0], pane.height() * scale[1]),
-                );
+                let scale = fit_quad_scale(fit_aspect, video_aspect);
+                // Region that anchors/hover-gates the info bar and the
+                // replace/gear buttons — the picture itself in `SideBySide`, but
+                // this slot's own half in `Split` (computed inline, rather than
+                // via the `hover_rect_at` closure above, to avoid holding a
+                // borrow of `self` across this loop's `&mut self` calls).
+                let anchor = match view_mode {
+                    ViewMode::SideBySide => egui::Rect::from_center_size(
+                        fit_within.center(),
+                        egui::vec2(fit_within.width() * scale[0], fit_within.height() * scale[1]),
+                    ),
+                    ViewMode::Split => pane,
+                };
                 if let Some(frame) = src.current.clone() {
                     // Always hand the frame over; the compositor skips re-uploading an
                     // already-resident pts, so this is cheap on repeated repaints.
-                    ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
-                        pane,
-                        VideoCallback::new(slot, Some(frame), scale),
-                    ));
+                    match view_mode {
+                        ViewMode::SideBySide => {
+                            ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
+                                pane,
+                                VideoCallback::new(slot, Some(frame), scale),
+                            ));
+                        }
+                        ViewMode::Split => {
+                            // `rect` (the full canvas) is passed as the callback's
+                            // viewport so both slots letterbox identically and
+                            // overlay; clipping to just this slot's half comes from
+                            // the enclosing `Painter`'s clip rect instead, which
+                            // egui_wgpu applies independently of the callback's own
+                            // viewport rect.
+                            ui.painter().with_clip_rect(pane).add(eframe::egui_wgpu::Callback::new_paint_callback(
+                                rect,
+                                VideoCallback::new(slot, Some(frame), scale),
+                            ));
+                        }
+                    }
                 } else {
                     // The current timeline position falls outside this source.
                     ui.painter().text(
@@ -607,11 +889,20 @@ impl eframe::App for App {
                 let mut toggle_settings = false;
                 let mut pending_offset_edit: Option<Seconds> = None;
                 let mut pending_offset_commit = false;
-                if ui.rect_contains_pointer(video_rect) {
-                    let margin = 8.0;
+                // Both corner buttons share one `margin`, used both as their
+                // distance from `anchor`'s edges and as the minimum gap between
+                // them — so as `anchor` narrows (e.g. the split divider dragged
+                // close to an edge), the gear button drops out first, then the
+                // replace button, rather than letting them overlap.
+                let margin = 8.0;
+                let replace_w = 96.0;
+                let gear_w = 24.0;
+                let has_room_for_replace = anchor.width() >= margin * 2.0 + replace_w;
+                let has_room_for_gear = anchor.width() >= margin * 3.0 + replace_w + gear_w;
+                if ui.rect_contains_pointer(anchor) && !dragging_divider && has_room_for_replace {
                     let btn_rect = egui::Rect::from_min_size(
-                        video_rect.left_top() + egui::vec2(margin, margin),
-                        egui::vec2(96.0, 24.0),
+                        anchor.left_top() + egui::vec2(margin, margin),
+                        egui::vec2(replace_w, 24.0),
                     );
                     let resp = ui.put(
                         btn_rect,
@@ -644,11 +935,10 @@ impl eframe::App for App {
                 // visible whenever the popup is open, even off-hover, so dragging
                 // the offset value doesn't yank the panel out from under the pointer
                 // the moment the mouse strays off the picture.
-                if ui.rect_contains_pointer(video_rect) || self.settings_open[slot] {
-                    let margin = 8.0;
+                if !dragging_divider && has_room_for_gear && (ui.rect_contains_pointer(anchor) || self.settings_open[slot]) {
                     let gear_rect = egui::Rect::from_min_size(
-                        video_rect.right_top() + egui::vec2(-margin - 24.0, margin),
-                        egui::vec2(24.0, 24.0),
+                        anchor.right_top() + egui::vec2(-margin - gear_w, margin),
+                        egui::vec2(gear_w, 24.0),
                     );
                     let resp = ui.put(
                         gear_rect,
@@ -760,7 +1050,7 @@ impl eframe::App for App {
                     );
                 }
 
-                if show_info {
+                if show_info && !dragging_divider {
                     // Displayed metadata comes from the prober (MediaInfo), which is
                     // richer than the decoder's decode-geometry info.
                     let meta = &src.info;
@@ -812,84 +1102,105 @@ impl eframe::App for App {
                     let v_pad = 8.0_f32; // total breathing room at the block's top and bottom edges
                     let can_expand = detail_text.is_some();
                     let expanded = can_expand && self.info_expanded[slot];
-
-                    // One panel, bottom-anchored to the picture itself so it never
-                    // spills past the video frame; it grows upward to fit a second
-                    // line when expanded, with no gap beyond ordinary line spacing
-                    // between the two rows of text.
-                    let rows = if expanded { 2.0 } else { 1.0 };
-                    let block = egui::Rect::from_min_max(
-                        egui::pos2(video_rect.left(), video_rect.bottom() - v_pad - line_h * rows),
-                        video_rect.right_bottom(),
-                    );
-                    ui.painter()
-                        .rect_filled(block, 0.0, egui::Color32::from_black_alpha(160));
-
-                    let primary_row = egui::Rect::from_min_max(
-                        egui::pos2(block.left(), block.top() + v_pad / 2.0),
-                        egui::pos2(block.right(), block.top() + v_pad / 2.0 + line_h),
-                    );
-
                     let arrow_w = 20.0_f32;
-                    let text_area = if can_expand {
-                        egui::Rect::from_min_max(
-                            primary_row.left_top(),
-                            egui::pos2(primary_row.right() - arrow_w, primary_row.bottom()),
-                        )
-                    } else {
-                        primary_row
-                    };
-                    ui.painter().text(
-                        text_area.center(),
-                        egui::Align2::CENTER_CENTER,
-                        text,
-                        font.clone(),
-                        egui::Color32::WHITE,
-                    );
 
-                    if can_expand {
-                        let arrow_rect = egui::Rect::from_min_max(
-                            egui::pos2(primary_row.right() - arrow_w, primary_row.top()),
-                            primary_row.right_bottom(),
+                    // Hide the whole bar rather than let its text overflow or get
+                    // clipped when `anchor` is too narrow to hold it — this is what
+                    // happens to the losing side once the split divider is dragged
+                    // close to an edge.
+                    let text_pad = 8.0_f32; // horizontal breathing room, both sides
+                    let text_w = ui
+                        .ctx()
+                        .fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE).size().x);
+                    let needed_w = text_w + text_pad + if can_expand { arrow_w } else { 0.0 };
+                    let fits = needed_w <= anchor.width();
+
+                    if fits {
+                        // One panel, bottom-anchored to `anchor` (the picture itself in
+                        // `SideBySide`, this slot's half in `Split`) so it never spills
+                        // past it; it grows upward to fit a second line when expanded,
+                        // with no gap beyond ordinary line spacing between the rows.
+                        let rows = if expanded { 2.0 } else { 1.0 };
+                        let block = egui::Rect::from_min_max(
+                            egui::pos2(anchor.left(), anchor.bottom() - v_pad - line_h * rows),
+                            anchor.right_bottom(),
                         );
-                        let arrow_id = ui.id().with(("info_expand_arrow", slot));
-                        let resp = ui.interact(arrow_rect, arrow_id, egui::Sense::click());
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        // Drawn as a triangle rather than a "▼"/"▶" glyph: the bundled
-                        // egui font doesn't cover the down-pointing triangle, so a text
-                        // glyph would fall back to a tofu box in that state.
-                        let c = arrow_rect.center();
-                        let s = 4.5_f32;
-                        let points = if expanded {
-                            vec![c + egui::vec2(-s, -s * 0.6), c + egui::vec2(s, -s * 0.6), c + egui::vec2(0.0, s * 0.6)]
-                        } else {
-                            vec![c + egui::vec2(-s * 0.6, -s), c + egui::vec2(-s * 0.6, s), c + egui::vec2(s * 0.6, 0.0)]
-                        };
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            points,
-                            egui::Color32::from_gray(220),
-                            egui::Stroke::NONE,
-                        ));
-                        if resp.clicked() {
-                            toggle_expanded = true;
-                        }
-                    }
+                        ui.painter()
+                            .rect_filled(block, 0.0, egui::Color32::from_black_alpha(160));
 
-                    if expanded {
-                        if let Some(detail_text) = &detail_text {
-                            let detail_row = egui::Rect::from_min_max(
-                                egui::pos2(block.left(), primary_row.bottom()),
-                                egui::pos2(block.right(), block.bottom() - v_pad / 2.0),
+                        let primary_row = egui::Rect::from_min_max(
+                            egui::pos2(block.left(), block.top() + v_pad / 2.0),
+                            egui::pos2(block.right(), block.top() + v_pad / 2.0 + line_h),
+                        );
+
+                        let text_area = if can_expand {
+                            egui::Rect::from_min_max(
+                                primary_row.left_top(),
+                                egui::pos2(primary_row.right() - arrow_w, primary_row.bottom()),
+                            )
+                        } else {
+                            primary_row
+                        };
+                        ui.painter().text(
+                            text_area.center(),
+                            egui::Align2::CENTER_CENTER,
+                            text,
+                            font.clone(),
+                            egui::Color32::WHITE,
+                        );
+
+                        if can_expand {
+                            let arrow_rect = egui::Rect::from_min_max(
+                                egui::pos2(primary_row.right() - arrow_w, primary_row.top()),
+                                primary_row.right_bottom(),
                             );
-                            ui.painter().text(
-                                detail_row.center(),
-                                egui::Align2::CENTER_CENTER,
-                                detail_text,
-                                font,
-                                egui::Color32::from_gray(215),
-                            );
+                            let arrow_id = ui.id().with(("info_expand_arrow", slot));
+                            let resp = ui.interact(arrow_rect, arrow_id, egui::Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            // Drawn as a triangle rather than a "▼"/"▶" glyph: the bundled
+                            // egui font doesn't cover the down-pointing triangle, so a text
+                            // glyph would fall back to a tofu box in that state.
+                            let c = arrow_rect.center();
+                            let s = 4.5_f32;
+                            let points = if expanded {
+                                vec![
+                                    c + egui::vec2(-s, -s * 0.6),
+                                    c + egui::vec2(s, -s * 0.6),
+                                    c + egui::vec2(0.0, s * 0.6),
+                                ]
+                            } else {
+                                vec![
+                                    c + egui::vec2(-s * 0.6, -s),
+                                    c + egui::vec2(-s * 0.6, s),
+                                    c + egui::vec2(s * 0.6, 0.0),
+                                ]
+                            };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                points,
+                                egui::Color32::from_gray(220),
+                                egui::Stroke::NONE,
+                            ));
+                            if resp.clicked() {
+                                toggle_expanded = true;
+                            }
+                        }
+
+                        if expanded {
+                            if let Some(detail_text) = &detail_text {
+                                let detail_row = egui::Rect::from_min_max(
+                                    egui::pos2(block.left(), primary_row.bottom()),
+                                    egui::pos2(block.right(), block.bottom() - v_pad / 2.0),
+                                );
+                                ui.painter().text(
+                                    detail_row.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    detail_text,
+                                    font,
+                                    egui::Color32::from_gray(215),
+                                );
+                            }
                         }
                     }
                 }
@@ -918,6 +1229,21 @@ impl eframe::App for App {
                         self.recompute_duration();
                     }
                 }
+            }
+
+            // The divider line itself, painted last (after the per-slot loop)
+            // so it's never occluded by a video frame or the info bar. The
+            // drag interaction that positions it already ran above, before the
+            // loop — see `dragging_divider`.
+            if view_mode == ViewMode::Split {
+                let x = rect.left() + rect.width() * self.split;
+                let (top, bottom) = (egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom()));
+                // Two-pass line — dark outline plus a light center — so it stays
+                // visible against arbitrary bright or dark video content.
+                ui.painter()
+                    .line_segment([top, bottom], egui::Stroke::new(3.0, egui::Color32::from_black_alpha(180)));
+                ui.painter()
+                    .line_segment([top, bottom], egui::Stroke::new(1.0, egui::Color32::from_gray(230)));
             }
         });
 
