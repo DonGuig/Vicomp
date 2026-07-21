@@ -332,6 +332,27 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Transport shortcuts, gated on nothing having keyboard focus (read before
+        // any widget is drawn this frame, so it reflects last frame's end state) so
+        // typing in the timecode box or an offset field isn't hijacked.
+        if root.memory(|m| m.focused()).is_none() {
+            let fps = self.reference_fps();
+            root.input(|i| {
+                if i.key_pressed(egui::Key::Space) {
+                    self.clock.toggle();
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    self.clock.step_frames(-1, fps);
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    self.clock.step_frames(1, fps);
+                }
+                if i.key_pressed(egui::Key::Enter) {
+                    self.clock.seek(0.0);
+                }
+            });
+        }
+
         self.update_frames();
 
         egui::Panel::top("toolbar").show(root, |ui| {
