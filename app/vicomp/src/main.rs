@@ -30,6 +30,14 @@ fn format_timecode(seconds: f64, with_hours: bool) -> String {
     }
 }
 
+/// Display unit for a source's offset control in its settings popup — a pure
+/// presentation choice; the underlying `offset`/`offset_edit` is always seconds.
+#[derive(Clone, Copy, PartialEq)]
+enum OffsetUnit {
+    Seconds,
+    Frames,
+}
+
 /// Parse `ss`, `mm:ss`, or `HH:mm:ss` timecodes (seconds may carry a
 /// fractional part) back into seconds. Returns `None` for anything else.
 fn parse_timecode(text: &str) -> Option<f64> {
@@ -101,6 +109,11 @@ struct App {
     last_pointer_pos: Option<egui::Pos2>,
     /// Per-slot toggle for the expanded detail row under the hover info bar.
     info_expanded: [bool; 2],
+    /// Per-slot toggle for the floating offset-settings popup opened by the
+    /// gear button in the video pane's top-right corner.
+    settings_open: [bool; 2],
+    /// Per-slot display unit for that popup's offset control.
+    offset_unit: [OffsetUnit; 2],
 }
 
 impl App {
@@ -135,6 +148,8 @@ impl App {
             time_edit: String::new(),
             last_pointer_pos: None,
             info_expanded: [false, false],
+            settings_open: [false, false],
+            offset_unit: [OffsetUnit::Seconds, OffsetUnit::Seconds],
         }
     }
 
@@ -354,30 +369,9 @@ impl eframe::App for App {
         });
 
         egui::Panel::bottom("transport").show(root, |ui| {
-            let mut offset_changed = false;
             ui.horizontal(|ui| {
-                for (slot, src) in self.sources.iter_mut().enumerate() {
-                    let Some(src) = src else { continue };
-                    ui.label(format!("{} offset", SLOT_NAMES[slot]));
-                    let resp = ui.add(
-                        egui::DragValue::new(&mut src.offset_edit)
-                            .speed(0.01)
-                            .fixed_decimals(3)
-                            .suffix(" s"),
-                    );
-                    // Commit on drag release; typed edits (no drag) commit as they land.
-                    let commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
-                    if commit && src.offset_edit != src.offset {
-                        src.offset = src.offset_edit;
-                        offset_changed = true;
-                    }
-                    ui.separator();
-                }
                 ui.label(&self.status);
             });
-            if offset_changed {
-                self.recompute_duration();
-            }
         });
 
         egui::CentralPanel::default().show(root, |ui| {
@@ -522,6 +516,9 @@ impl eframe::App for App {
                 // actual `open_file` call happens once that borrow ends.
                 let mut replace_clicked = false;
                 let mut toggle_expanded = false;
+                let mut toggle_settings = false;
+                let mut pending_offset_edit: Option<Seconds> = None;
+                let mut pending_offset_commit = false;
                 if ui.rect_contains_pointer(video_rect) {
                     let margin = 8.0;
                     let btn_rect = egui::Rect::from_min_size(
@@ -551,6 +548,120 @@ impl eframe::App for App {
                     }
                     if resp.clicked() {
                         replace_clicked = true;
+                    }
+                }
+
+                // Gear button opening the offset-settings popup, mirrored into the
+                // opposite (top-right) corner from the replace button above. Kept
+                // visible whenever the popup is open, even off-hover, so dragging
+                // the offset value doesn't yank the panel out from under the pointer
+                // the moment the mouse strays off the picture.
+                if ui.rect_contains_pointer(video_rect) || self.settings_open[slot] {
+                    let margin = 8.0;
+                    let gear_rect = egui::Rect::from_min_size(
+                        video_rect.right_top() + egui::vec2(-margin - 24.0, margin),
+                        egui::vec2(24.0, 24.0),
+                    );
+                    let resp = ui.put(
+                        gear_rect,
+                        egui::Button::new(
+                            egui::RichText::new("⚙").size(13.0).color(egui::Color32::from_gray(230)),
+                        )
+                        .fill(egui::Color32::from_black_alpha(130))
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(4.0),
+                    );
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(
+                            gear_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.clicked() {
+                        toggle_settings = true;
+                    }
+
+                    if self.settings_open[slot] {
+                        let panel_rect = egui::Rect::from_min_size(
+                            egui::pos2(gear_rect.right() - 172.0, gear_rect.bottom() + 4.0),
+                            egui::vec2(172.0, 52.0),
+                        );
+                        ui.painter()
+                            .rect_filled(panel_rect, 4.0, egui::Color32::from_black_alpha(210));
+                        ui.painter().rect_stroke(
+                            panel_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(panel_rect.shrink(6.0)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new("Time offset")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(210)),
+                                );
+                                ui.horizontal(|ui| {
+                                    // This source's own fps (MediaInfo, decoder-filled if
+                                    // absent) — falls back to 25 only for the rare
+                                    // VFR/unknown case where neither reports one.
+                                    let fps = if src.info.fps > 0.0 { src.info.fps } else { 25.0 };
+                                    let resp = match self.offset_unit[slot] {
+                                        OffsetUnit::Seconds => {
+                                            let mut val = src.offset_edit;
+                                            let r = ui.add(
+                                                egui::DragValue::new(&mut val)
+                                                    .speed(0.01)
+                                                    .fixed_decimals(3)
+                                                    .suffix(" s"),
+                                            );
+                                            if val != src.offset_edit {
+                                                pending_offset_edit = Some(val);
+                                            }
+                                            r
+                                        }
+                                        OffsetUnit::Frames => {
+                                            // Rounded to the nearest whole frame for display
+                                            // and dragging; the stored value stays exact
+                                            // seconds until this control changes it.
+                                            let mut frames = (src.offset_edit * fps).round();
+                                            let r = ui.add(
+                                                egui::DragValue::new(&mut frames)
+                                                    .speed(1.0)
+                                                    .fixed_decimals(0)
+                                                    .suffix(" f"),
+                                            );
+                                            if (frames / fps - src.offset_edit).abs() > 1e-9 {
+                                                pending_offset_edit = Some(frames / fps);
+                                            }
+                                            r
+                                        }
+                                    };
+                                    // Commit on drag release; typed edits (no drag) commit
+                                    // as they land — same rule the old bottom-bar control used.
+                                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                        pending_offset_commit = true;
+                                    }
+
+                                    let mut unit = self.offset_unit[slot];
+                                    egui::ComboBox::from_id_salt(("offset_unit", slot))
+                                        .selected_text(match unit {
+                                            OffsetUnit::Seconds => "s",
+                                            OffsetUnit::Frames => "f",
+                                        })
+                                        .width(36.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut unit, OffsetUnit::Seconds, "Seconds");
+                                            ui.selectable_value(&mut unit, OffsetUnit::Frames, "Frames");
+                                        });
+                                    self.offset_unit[slot] = unit;
+                                });
+                            },
+                        );
                     }
                 }
                 if drop_hover {
@@ -700,6 +811,25 @@ impl eframe::App for App {
                 }
                 if toggle_expanded {
                     self.info_expanded[slot] ^= true;
+                }
+                if toggle_settings {
+                    self.settings_open[slot] ^= true;
+                }
+                if let Some(new_edit) = pending_offset_edit {
+                    self.sources[slot].as_mut().unwrap().offset_edit = new_edit;
+                }
+                if pending_offset_commit {
+                    let changed = {
+                        let s = self.sources[slot].as_mut().unwrap();
+                        let dirty = s.offset_edit != s.offset;
+                        if dirty {
+                            s.offset = s.offset_edit;
+                        }
+                        dirty
+                    };
+                    if changed {
+                        self.recompute_duration();
+                    }
                 }
             }
         });
