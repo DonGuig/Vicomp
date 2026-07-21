@@ -1244,6 +1244,53 @@ impl eframe::App for App {
                     .line_segment([top, bottom], egui::Stroke::new(3.0, egui::Color32::from_black_alpha(180)));
                 ui.painter()
                     .line_segment([top, bottom], egui::Stroke::new(1.0, egui::Color32::from_gray(230)));
+
+                // A drag-handle hint that rides the line at the pointer's height
+                // whenever it's anywhere over the canvas — not just the divider's
+                // own narrow hit-strip — so the divider reads as draggable before
+                // the user has stumbled onto its exact pixel line.
+                if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                    if rect.contains(pointer) {
+                        let handle_w = 16.0;
+                        let handle_h = 26.0;
+                        let handle_y = pointer.y.clamp(rect.top() + handle_h / 2.0, rect.bottom() - handle_h / 2.0);
+                        let center = egui::pos2(x, handle_y);
+                        let handle = egui::Rect::from_center_size(center, egui::vec2(handle_w, handle_h));
+                        ui.painter()
+                            .rect_filled(handle, handle_w / 2.0, egui::Color32::from_black_alpha(190));
+                        ui.painter().rect_stroke(
+                            handle,
+                            handle_w / 2.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(230)),
+                            egui::StrokeKind::Inside,
+                        );
+                        // Two triangles pointing outward, rather than a "↔" glyph:
+                        // same reasoning as the info bar's expand arrow — no glyph
+                        // coverage guarantee in the bundled font.
+                        let s = 3.5_f32;
+                        let left_tip = center + egui::vec2(-handle_w * 0.22, 0.0);
+                        let right_tip = center + egui::vec2(handle_w * 0.22, 0.0);
+                        let arrow_color = egui::Color32::from_gray(230);
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                left_tip + egui::vec2(s * 0.5, -s),
+                                left_tip + egui::vec2(s * 0.5, s),
+                                left_tip + egui::vec2(-s * 0.7, 0.0),
+                            ],
+                            arrow_color,
+                            egui::Stroke::NONE,
+                        ));
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                right_tip + egui::vec2(-s * 0.5, -s),
+                                right_tip + egui::vec2(-s * 0.5, s),
+                                right_tip + egui::vec2(s * 0.7, 0.0),
+                            ],
+                            arrow_color,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                }
             }
         });
 
