@@ -14,6 +14,65 @@ use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
 
+/// Global OS cursor position, queried directly instead of through winit's
+/// event queue. Needed only for drag-and-drop: winit's file-drag handling
+/// discards the cursor position on both platforms (macOS's `draggingEntered:`
+/// carries no coordinates at all; Windows' `IDropTarget` receives one but
+/// winit never forwards it), so `egui::PointerState` goes stale for the
+/// entire duration of an OS-level file drag. Polling the OS ourselves is the
+/// only way to know which pane a dragged file is actually over.
+mod cursor_pos {
+    #[cfg(target_os = "macos")]
+    mod imp {
+        use std::os::raw::c_void;
+
+        #[repr(C)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+
+        // CGEventGetLocation reports in the same top-left-origin, y-down
+        // "point" space (unscaled by backing/Retina factor) that winit's
+        // window positions use, so no unit conversion is needed here.
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventCreate(source: *const c_void) -> *const c_void;
+            fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        /// Global mouse position in logical screen points.
+        pub fn global_mouse_pos_logical(_scale_factor: f64) -> (f64, f64) {
+            unsafe {
+                let event = CGEventCreate(std::ptr::null());
+                let p = CGEventGetLocation(event);
+                CFRelease(event);
+                (p.x, p.y)
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    mod imp {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        /// Global mouse position in logical screen points. `GetCursorPos`
+        /// reports physical pixels, so divide out the window's scale factor
+        /// to land in the same logical space winit's window positions use.
+        pub fn global_mouse_pos_logical(scale_factor: f64) -> (f64, f64) {
+            let mut p = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut p);
+            }
+            (p.x as f64 / scale_factor, p.y as f64 / scale_factor)
+        }
+    }
+
+    pub use imp::global_mouse_pos_logical;
+}
+
 /// Format seconds as `mm:ss.ms`, or `HH:mm:ss.ms` when `with_hours` is set.
 fn format_timecode(seconds: f64, with_hours: bool) -> String {
     let total_ms = (seconds.max(0.0) * 1000.0).round() as i64;
@@ -102,11 +161,6 @@ struct App {
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
     time_edit: String,
-    /// Last known pointer position, kept across frames because a native file
-    /// drop can land in a frame where the OS has already stopped reporting
-    /// pointer motion — without this we'd have no way to tell which pane it
-    /// fell on.
-    last_pointer_pos: Option<egui::Pos2>,
     /// Per-slot toggle for the expanded detail row under the hover info bar.
     info_expanded: [bool; 2],
     /// Per-slot toggle for the floating offset-settings popup opened by the
@@ -146,7 +200,6 @@ impl App {
             prober,
             status,
             time_edit: String::new(),
-            last_pointer_pos: None,
             info_expanded: [false, false],
             settings_open: [false, false],
             offset_unit: [OffsetUnit::Seconds, OffsetUnit::Seconds],
@@ -237,14 +290,20 @@ impl App {
         self.clock.set_duration(end);
     }
 
-    /// Frame-step reference: the first loaded source, per the sync design.
+    /// Frame-step reference: the highest fps among loaded sources, so a step
+    /// never overshoots the shortest frame duration of any of them.
     fn reference_fps(&self) -> f64 {
-        self.sources
+        let max_fps = self
+            .sources
             .iter()
             .flatten()
-            .next()
             .map(|s| s.decoder.info().fps)
-            .unwrap_or(25.0)
+            .fold(0.0_f64, f64::max);
+        if max_fps > 0.0 {
+            max_fps
+        } else {
+            25.0
+        }
     }
 
     /// Pull, for every source, the frame that should be on screen at the current
@@ -272,7 +331,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.update_frames();
 
         egui::Panel::top("toolbar").show(root, |ui| {
@@ -411,18 +470,27 @@ impl eframe::App for App {
             let show_info = (0..self.sources.len())
                 .any(|slot| video_rect_at(slot).is_some_and(|r| ui.rect_contains_pointer(r)));
 
-            // Drag-and-drop: egui's dropped/hovered file events carry no position,
-            // so track the pointer ourselves and keep the last known spot — by the
-            // time a drop lands, some platforms have already stopped reporting
-            // pointer motion for the frame.
-            if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
-                self.last_pointer_pos = Some(p);
-            }
+            // Drag-and-drop: winit discards the cursor position during an OS-level
+            // file drag on both platforms (see `cursor_pos`), so egui's own pointer
+            // state is stale for the whole drag. Query the OS directly instead, and
+            // only while a drag is actually in flight — this bypasses egui/winit
+            // entirely, so it's the one place in the app that needs the raw window.
             let dragging_files = ui.input(|i| !i.raw.hovered_files.is_empty());
             let dropped_path = ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
-            let drop_target = self
-                .last_pointer_pos
-                .and_then(|p| (0..self.sources.len()).find(|&s| pane_at(s).contains(p)));
+            let drop_target = if dragging_files || dropped_path.is_some() {
+                frame.winit_window().and_then(|window| {
+                    let origin = window.inner_position().ok()?;
+                    let scale = window.scale_factor();
+                    let (mx, my) = cursor_pos::global_mouse_pos_logical(scale);
+                    let p = egui::pos2(
+                        mx as f32 - (origin.x as f64 / scale) as f32,
+                        my as f32 - (origin.y as f64 / scale) as f32,
+                    );
+                    (0..self.sources.len()).find(|&s| pane_at(s).contains(p))
+                })
+            } else {
+                None
+            };
             if let (Some(path), Some(slot)) = (dropped_path, drop_target) {
                 self.load_path(slot, path);
             }
@@ -468,11 +536,10 @@ impl eframe::App for App {
                         self.open_file(slot);
                     }
                     if drop_hover {
-                        ui.painter().rect_stroke(
-                            pane.shrink(3.0),
-                            4.0,
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 170, 210)),
-                            egui::StrokeKind::Inside,
+                        ui.painter().rect_filled(
+                            pane,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(70, 130, 180, 100),
                         );
                     }
                     continue;
@@ -665,11 +732,10 @@ impl eframe::App for App {
                     }
                 }
                 if drop_hover {
-                    ui.painter().rect_stroke(
-                        video_rect,
-                        4.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 170, 210)),
-                        egui::StrokeKind::Inside,
+                    ui.painter().rect_filled(
+                        pane,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(70, 130, 180, 100),
                     );
                 }
 
