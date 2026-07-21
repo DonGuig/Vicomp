@@ -131,6 +131,10 @@ struct MiTrack {
     sub_type: Option<String>,
     #[serde(rename = "Format")]
     format: Option<String>,
+    #[serde(rename = "Format_Profile")]
+    format_profile: Option<String>,
+    #[serde(rename = "Format_Level")]
+    format_level: Option<String>,
     #[serde(rename = "Duration")]
     duration: Option<String>,
     #[serde(rename = "Width")]
@@ -141,6 +145,10 @@ struct MiTrack {
     frame_rate: Option<String>,
     #[serde(rename = "BitDepth")]
     bit_depth: Option<String>,
+    #[serde(rename = "BitRate_Maximum")]
+    bit_rate_maximum: Option<String>,
+    #[serde(rename = "ColorSpace")]
+    color_space: Option<String>,
     #[serde(rename = "ChromaSubsampling")]
     chroma_subsampling: Option<String>,
     #[serde(rename = "ScanType")]
@@ -179,7 +187,11 @@ fn parse_mediainfo_json(json: &str) -> Option<VideoInfo> {
     let codec = video.format.clone().unwrap_or_default();
 
     let container = general.and_then(|g| non_empty(g.format.clone()));
+    let format_profile = non_empty(video.format_profile.clone());
+    let format_level = non_empty(video.format_level.clone());
     let bit_depth = parse_u32(video.bit_depth.as_deref());
+    let max_bitrate = parse_u64(video.bit_rate_maximum.as_deref());
+    let color_space = non_empty(video.color_space.clone());
     let chroma_subsampling = non_empty(video.chroma_subsampling.clone());
     let scan_type = video.scan_type.as_deref().and_then(parse_scan_type);
     let color = vicomp_core::ColorInfo {
@@ -206,7 +218,11 @@ fn parse_mediainfo_json(json: &str) -> Option<VideoInfo> {
         duration,
         codec,
         container,
+        format_profile,
+        format_level,
         bit_depth,
+        max_bitrate,
+        color_space,
         chroma_subsampling,
         scan_type,
         color,
@@ -216,6 +232,13 @@ fn parse_mediainfo_json(json: &str) -> Option<VideoInfo> {
 
 /// Parse a MediaInfo integer string (tolerating stray whitespace grouping).
 fn parse_u32(s: Option<&str>) -> Option<u32> {
+    let s = s?;
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Parse a MediaInfo integer string into a `u64` (bitrates can exceed `u32`).
+fn parse_u64(s: Option<&str>) -> Option<u64> {
     let s = s?;
     let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -264,11 +287,15 @@ mod tests {
           {
             "@type": "Video",
             "Format": "ProRes",
+            "Format_Profile": "422 Profile",
+            "Format_Level": "5.1",
             "Width": "1920",
             "Height": "1080",
             "FrameRate": "25.000",
             "Duration": "4.000",
             "BitDepth": "10",
+            "BitRate_Maximum": "220000000",
+            "ColorSpace": "YUV",
             "ChromaSubsampling": "4:2:2",
             "ScanType": "Progressive",
             "colour_primaries": "BT.709",
@@ -289,7 +316,11 @@ mod tests {
         assert!((info.duration - 4.0).abs() < 1e-9);
         assert_eq!(info.codec, "ProRes");
         assert_eq!(info.container.as_deref(), Some("MPEG-4"));
+        assert_eq!(info.format_profile.as_deref(), Some("422 Profile"));
+        assert_eq!(info.format_level.as_deref(), Some("5.1"));
         assert_eq!(info.bit_depth, Some(10));
+        assert_eq!(info.max_bitrate, Some(220_000_000));
+        assert_eq!(info.color_space.as_deref(), Some("YUV"));
         assert_eq!(info.chroma_subsampling.as_deref(), Some("4:2:2"));
         assert_eq!(info.scan_type, Some(ScanType::Progressive));
         assert_eq!(info.color.primaries.as_deref(), Some("BT.709"));

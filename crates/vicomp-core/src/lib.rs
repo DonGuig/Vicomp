@@ -29,8 +29,18 @@ pub struct VideoInfo {
     pub codec: String,
     /// Container/wrapper format (e.g. "MPEG-4", "Matroska", "MXF").
     pub container: Option<String>,
+    /// Codec profile as reported, e.g. "High", "422 Profile". MediaInfo reports
+    /// the level (e.g. "4.1") as a separate field; combine as "{profile}@L{level}"
+    /// for display, the conventional H.264/HEVC notation.
+    pub format_profile: Option<String>,
+    /// Codec level as reported, e.g. "4.1", "5.1".
+    pub format_level: Option<String>,
     /// Bits per component (e.g. 8, 10, 12).
     pub bit_depth: Option<u32>,
+    /// Peak bitrate in bits per second, when the source declares one (VBR).
+    pub max_bitrate: Option<u64>,
+    /// Colour model, e.g. "YUV", "RGB".
+    pub color_space: Option<String>,
     /// Chroma subsampling as reported, e.g. "4:2:0", "4:2:2", "4:4:4".
     pub chroma_subsampling: Option<String>,
     /// Progressive vs. interlaced scan, when known.
@@ -57,7 +67,11 @@ impl VideoInfo {
             duration,
             codec: codec.into(),
             container: None,
+            format_profile: None,
+            format_level: None,
             bit_depth: None,
+            max_bitrate: None,
+            color_space: None,
             chroma_subsampling: None,
             scan_type: None,
             color: ColorInfo::default(),
