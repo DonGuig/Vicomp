@@ -49,6 +49,10 @@ is absent (falls back to ffmpeg).
   a new approach, an architectural choice, a change touching multiple files, anything
   with more than one reasonable option — briefly describe how I intend to do it and ask
   whether that's okay, rather than just proceeding. When in doubt, ask.
+- **Don't drive the GUI yourself** (no `osascript`/`System Events` clicks, no synthetic
+  mouse/keyboard automation against the running app). I'll do interactive testing of the
+  app myself. It's fine to launch the app to confirm it starts and to build/test/lint —
+  just don't simulate clicks, hovers, or drags on the window.
 
 ## Conventions & settled decisions
 
