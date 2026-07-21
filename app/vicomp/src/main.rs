@@ -99,6 +99,8 @@ struct App {
     /// pointer motion — without this we'd have no way to tell which pane it
     /// fell on.
     last_pointer_pos: Option<egui::Pos2>,
+    /// Per-slot toggle for the expanded detail row under the hover info bar.
+    info_expanded: [bool; 2],
 }
 
 impl App {
@@ -132,6 +134,7 @@ impl App {
             status,
             time_edit: String::new(),
             last_pointer_pos: None,
+            info_expanded: [false, false],
         }
     }
 
@@ -518,6 +521,7 @@ impl eframe::App for App {
                 // Deferred: `src` still borrows `self.sources[slot]` below, so the
                 // actual `open_file` call happens once that borrow ends.
                 let mut replace_clicked = false;
+                let mut toggle_expanded = false;
                 if ui.rect_contains_pointer(video_rect) {
                     let margin = 8.0;
                     let btn_rect = egui::Rect::from_min_size(
@@ -579,24 +583,123 @@ impl eframe::App for App {
                         meta.codec,
                         format_timecode(meta.duration, true)
                     );
+
+                    // MediaInfo reports profile and level as separate fields; combine
+                    // them with the conventional H.264/HEVC "Profile@Lx.y" notation.
+                    let profile = meta.format_profile.clone().map(|p| match &meta.format_level {
+                        Some(level) => format!("{p}@L{level}"),
+                        None => p,
+                    });
+
+                    // Extra reference fields for the expandable detail row, in the
+                    // fixed order requested: profile, max bitrate, color space,
+                    // chroma subsampling, color primaries. Absent ones are skipped
+                    // rather than shown as placeholders, since coverage varies by
+                    // source and by prober backend.
+                    let detail_parts: Vec<String> = [
+                        profile,
+                        meta.max_bitrate
+                            .map(|bps| format!("{:.1} Mb/s (max)", bps as f64 / 1_000_000.0)),
+                        meta.color_space.clone(),
+                        meta.chroma_subsampling.clone(),
+                        meta.color.primaries.clone(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let detail_text = (!detail_parts.is_empty()).then(|| detail_parts.join("   •   "));
+
                     let font = egui::TextStyle::Small.resolve(ui.style());
-                    let bar_h = ui.ctx().fonts_mut(|f| f.row_height(&font)) + 8.0;
-                    let bar = egui::Rect::from_min_max(
-                        egui::pos2(video_rect.left(), video_rect.bottom() - bar_h),
+                    let line_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+                    let v_pad = 8.0_f32; // total breathing room at the block's top and bottom edges
+                    let can_expand = detail_text.is_some();
+                    let expanded = can_expand && self.info_expanded[slot];
+
+                    // One panel, bottom-anchored to the picture itself so it never
+                    // spills past the video frame; it grows upward to fit a second
+                    // line when expanded, with no gap beyond ordinary line spacing
+                    // between the two rows of text.
+                    let rows = if expanded { 2.0 } else { 1.0 };
+                    let block = egui::Rect::from_min_max(
+                        egui::pos2(video_rect.left(), video_rect.bottom() - v_pad - line_h * rows),
                         video_rect.right_bottom(),
                     );
                     ui.painter()
-                        .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(160));
+                        .rect_filled(block, 0.0, egui::Color32::from_black_alpha(160));
+
+                    let primary_row = egui::Rect::from_min_max(
+                        egui::pos2(block.left(), block.top() + v_pad / 2.0),
+                        egui::pos2(block.right(), block.top() + v_pad / 2.0 + line_h),
+                    );
+
+                    let arrow_w = 20.0_f32;
+                    let text_area = if can_expand {
+                        egui::Rect::from_min_max(
+                            primary_row.left_top(),
+                            egui::pos2(primary_row.right() - arrow_w, primary_row.bottom()),
+                        )
+                    } else {
+                        primary_row
+                    };
                     ui.painter().text(
-                        bar.center(),
+                        text_area.center(),
                         egui::Align2::CENTER_CENTER,
                         text,
-                        font,
+                        font.clone(),
                         egui::Color32::WHITE,
                     );
+
+                    if can_expand {
+                        let arrow_rect = egui::Rect::from_min_max(
+                            egui::pos2(primary_row.right() - arrow_w, primary_row.top()),
+                            primary_row.right_bottom(),
+                        );
+                        let arrow_id = ui.id().with(("info_expand_arrow", slot));
+                        let resp = ui.interact(arrow_rect, arrow_id, egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        // Drawn as a triangle rather than a "▼"/"▶" glyph: the bundled
+                        // egui font doesn't cover the down-pointing triangle, so a text
+                        // glyph would fall back to a tofu box in that state.
+                        let c = arrow_rect.center();
+                        let s = 4.5_f32;
+                        let points = if expanded {
+                            vec![c + egui::vec2(-s, -s * 0.6), c + egui::vec2(s, -s * 0.6), c + egui::vec2(0.0, s * 0.6)]
+                        } else {
+                            vec![c + egui::vec2(-s * 0.6, -s), c + egui::vec2(-s * 0.6, s), c + egui::vec2(s * 0.6, 0.0)]
+                        };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            points,
+                            egui::Color32::from_gray(220),
+                            egui::Stroke::NONE,
+                        ));
+                        if resp.clicked() {
+                            toggle_expanded = true;
+                        }
+                    }
+
+                    if expanded {
+                        if let Some(detail_text) = &detail_text {
+                            let detail_row = egui::Rect::from_min_max(
+                                egui::pos2(block.left(), primary_row.bottom()),
+                                egui::pos2(block.right(), block.bottom() - v_pad / 2.0),
+                            );
+                            ui.painter().text(
+                                detail_row.center(),
+                                egui::Align2::CENTER_CENTER,
+                                detail_text,
+                                font,
+                                egui::Color32::from_gray(215),
+                            );
+                        }
+                    }
                 }
                 if replace_clicked {
                     self.open_file(slot);
+                }
+                if toggle_expanded {
+                    self.info_expanded[slot] ^= true;
                 }
             }
         });
