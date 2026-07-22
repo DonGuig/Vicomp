@@ -383,13 +383,28 @@ pub fn fit_quad_scale(rect_aspect: f32, video_aspect: f32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
     use vicomp_decode::{ChromaSubsampling, Decoder};
+
+    /// Guards every GPU test below so at most one runs at a time. Some
+    /// environments — observed on a Parallels-virtualized Windows VM — crash the
+    /// whole test *process* with an access violation if multiple wgpu
+    /// adapters/devices are created concurrently from `cargo test`'s default
+    /// parallel test threads, instead of failing any individual test cleanly.
+    /// Poison-tolerant (`test_device` recovers via `unwrap_or_else`): there's no
+    /// actual shared state to protect here, just mutual exclusion of GPU work, so
+    /// one test panicking while holding this shouldn't cascade into spurious
+    /// failures for every GPU test that runs after it.
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Acquires a wgpu adapter/device for the headless GPU tests below, skipping
     /// cleanly (`None`) when no adapter is available, or when `require_16bit` is set
     /// and the adapter lacks `TEXTURE_FORMAT_16BIT_NORM` (needed by any test that
-    /// uploads a 10/12-bit `R16Unorm` plane).
-    fn test_device(require_16bit: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
+    /// uploads a 10/12-bit `R16Unorm` plane). Also returns the `GPU_TEST_LOCK` guard
+    /// — callers must hold it for their *entire* test body, not just this setup
+    /// call, so no two GPU tests' device usage ever overlaps in time.
+    fn test_device(require_16bit: bool) -> Option<(MutexGuard<'static, ()>, wgpu::Device, wgpu::Queue)> {
+        let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::default();
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -405,7 +420,8 @@ mod tests {
             }
             desc.required_features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         }
-        Some(pollster::block_on(adapter.request_device(&desc)).expect("request_device"))
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).expect("request_device");
+        Some((guard, device, queue))
     }
 
     /// Renders `frame` (uploaded into slot 0) with the given `uniforms` onto an
@@ -506,7 +522,7 @@ mod tests {
         const W: u32 = 64; // 64*4 = 256-byte rows → satisfies copy alignment.
         const H: u32 = 48;
 
-        let Some((device, queue)) = test_device(false) else { return };
+        let Some((_guard, device, queue)) = test_device(false) else { return };
 
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut res = CompositorResources::new(&device, format);
@@ -642,7 +658,7 @@ mod tests {
         const W: u32 = 64;
         const H: u32 = 48;
 
-        let Some((device, queue)) = test_device(true) else { return };
+        let Some((_guard, device, queue)) = test_device(true) else { return };
 
         let target_format = wgpu::TextureFormat::Rgba16Float;
         let mut res = CompositorResources::new(&device, target_format);
@@ -789,7 +805,7 @@ mod tests {
     /// mapping would still pass a weaker "isn't black" check).
     #[test]
     fn gbr_layout_maps_planes_to_rgb_correctly() {
-        let Some((device, queue)) = test_device(false) else { return };
+        let Some((_guard, device, queue)) = test_device(false) else { return };
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
 
         let fmt = PixelFormat { layout: PixelLayout::Gbr, bits: 8 };
@@ -814,7 +830,7 @@ mod tests {
     /// different code path rather than being a dead/no-op branch.
     #[test]
     fn space_709_uniform_selects_a_different_matrix() {
-        let Some((device, queue)) = test_device(false) else { return };
+        let Some((_guard, device, queue)) = test_device(false) else { return };
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
 
         // Y mid-gray, Cb/Cr pushed off-neutral: both matrices agree at neutral
@@ -854,7 +870,7 @@ mod tests {
             eprintln!("mediainfo not found on PATH — skipping real-clip render test");
             return;
         };
-        let Some((device, queue)) = test_device(true) else { return };
+        let Some((_guard, device, queue)) = test_device(true) else { return };
         let clip = std::path::PathBuf::from(clip);
 
         let info = prober.probe(&clip).expect("mediainfo probe");
