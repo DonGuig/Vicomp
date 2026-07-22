@@ -13,13 +13,17 @@ Cargo workspace (`edition = 2021`, no pinned toolchain). Crates, in dependency o
   unit-tested; keep it that way (no third-party crates here).
 - **`crates/vicomp-decode`** — Frame decoding and metadata probing, behind two traits:
   - `Decoder` — produces CPU-side `Frame`s. Backend: `FfmpegCliDecoder` pipes raw
-    `yuv420p` from a **user-supplied** `ffmpeg` (no bundled FFmpeg, for licensing).
+    frames from a **user-supplied** `ffmpeg` (no bundled FFmpeg, for licensing), in a
+    `PixelFormat` chosen per source (8/10/12-bit × 4:2:0/4:2:2/4:4:4, or native RGB)
+    from the prober's metadata — see `PixelFormat::from_video_info`. Each source
+    decodes on its own background thread (`FrameWorker`), never blocking the UI.
     `SyntheticDecoder` is a dependency-free test pattern.
   - `Prober` (`probe.rs`) — reads metadata without decoding. `MediaInfoProber` shells
     out to `mediainfo --Output=JSON` (primary); `FfmpegProber` is the fallback.
     `default_prober()` resolves MediaInfo-first, ffmpeg-second.
-- **`crates/vicomp-render`** — GPU compositor (wgpu): uploads YUV planes, converts to
-  RGB in a fragment shader, composites per view mode via an egui paint callback.
+- **`crates/vicomp-render`** — GPU compositor (wgpu): uploads YUV (or native RGB)
+  planes at the source's own bit depth (`R8Unorm`/`R16Unorm`), converts to RGB in a
+  fragment shader, composites per view mode via an egui paint callback.
 - **`crates/vicomp-audio`** — Audio output (cpal), slaved to the master clock.
   **Currently a stub.**
 - **`app/vicomp`** — The `eframe` desktop app tying it together (`default-run = "vicomp"`).
@@ -59,8 +63,12 @@ is absent (falls back to ffmpeg).
 - **`vicomp-core` has zero third-party dependencies.** Don't add any.
 - **No bundled/linked FFmpeg** — Vicomp executes the user's own `ffmpeg`. This is the
   core licensing posture; don't introduce an FFmpeg dependency.
-- Rendering pipeline (yuv420p over the pipe → shader YUV→RGB → custom wgpu compositor)
-  and the MediaInfo-CLI metadata backend are **settled** — don't reopen without cause.
+- Rendering pipeline (source-adaptive pixel format over the pipe → shader YUV→RGB
+  → custom wgpu compositor) and the MediaInfo-CLI metadata backend are **settled**
+  — don't reopen without cause. The pipe format is deliberately *not* fixed to one
+  format — `PixelFormat::from_video_info` picks it per source (8/10/12-bit ×
+  4:2:0/4:2:2/4:4:4, or RGB) so grading-precision sources aren't collapsed to 8-bit
+  4:2:0; don't "simplify" that back to a single hardcoded format.
 - Timeline stretches with per-source offsets, which is **incompatible with honoring a
   file's own timecode**; `VideoInfo.timecode_start` is captured but not shown in the GUI.
 - Target platforms: **macOS + Windows** (Linux postponed).
