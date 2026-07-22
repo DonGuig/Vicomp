@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
-use vicomp_core::{PlaybackClock, Seconds, VideoInfo, ViewMode};
+use vicomp_core::{frame_index_at, PlaybackClock, Seconds, VideoInfo, ViewMode};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools, FfmpegVersion};
-use vicomp_decode::{default_prober, Decoder, Frame, Prober};
+use vicomp_decode::{default_prober, Decoder, Frame, FrameWorker, Prober};
 use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
@@ -357,12 +357,15 @@ fn main() -> eframe::Result {
     eframe::run_native("Vicomp", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
-/// One loaded video: its decoder, the frame currently on screen, and its
+/// One loaded video: its decode worker, the frame currently on screen, and its
 /// alignment offset on the master timeline (see `PlaybackClock::source_pts`).
 struct Source {
-    decoder: Box<dyn Decoder>,
-    /// Rich metadata from the prober (MediaInfo), for the info overlay. Distinct
-    /// from `decoder.info()`, which carries only the decode-critical geometry.
+    /// Runs the actual `Decoder` on its own thread, so a heavy decode/reseek never
+    /// blocks the UI thread — see `FrameWorker`'s doc comment.
+    worker: FrameWorker,
+    /// Rich metadata from the prober (MediaInfo), for the info overlay *and* for the
+    /// geometry/fps/duration the UI thread needs — `decoder.info()` now lives on the
+    /// worker thread and isn't reachable from here, so this is authoritative instead.
     info: VideoInfo,
     /// Display name for the hover overlay (the opened file's name).
     name: String,
@@ -372,9 +375,17 @@ struct Source {
     /// drag ends — retargeting the decoder at every intermediate value would
     /// force a re-seek per mouse move and make playback stagger.
     offset_edit: Seconds,
+    /// Frame index most recently sent to the worker, so `update_frames` doesn't
+    /// resend the same request every repaint while parked on one frame (paused, or
+    /// between this source's own frame boundaries).
+    last_sent_index: Option<i64>,
 }
 
 struct App {
+    /// Cloned at startup so `set_source` can hand each decode worker a `wake`
+    /// closure that requests a repaint — `egui::Context` is a cheap `Arc`-backed
+    /// clone, safe to send into a worker thread.
+    egui_ctx: egui::Context,
     clock: PlaybackClock,
     /// Index = compositor slot: 0 = A (left), 1 = B (right).
     sources: [Option<Source>; 2],
@@ -458,6 +469,7 @@ impl App {
         let ffmpeg_dialog_open = ffmpeg.is_none();
 
         Self {
+            egui_ctx: cc.egui_ctx.clone(),
             clock: PlaybackClock::new(0.0),
             sources: [None, None],
             master_shift: 0.0,
@@ -546,9 +558,20 @@ impl App {
 
     /// Install a decoder into `slot`. Keeps the clock position, so loading B
     /// doesn't restart A. Starts playback, so opening a video immediately plays it.
+    /// Replacing an already-loaded slot drops (and joins) the old `FrameWorker`
+    /// first, so its ffmpeg subprocess is cleanly killed before the new one spawns.
     fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>, info: VideoInfo, name: String) {
-        self.sources[slot] =
-            Some(Source { decoder, info, name, current: None, offset: 0.0, offset_edit: 0.0 });
+        let ctx = self.egui_ctx.clone();
+        let worker = FrameWorker::spawn(decoder, move || ctx.request_repaint());
+        self.sources[slot] = Some(Source {
+            worker,
+            info,
+            name,
+            current: None,
+            offset: 0.0,
+            offset_edit: 0.0,
+            last_sent_index: None,
+        });
         self.recompute_duration();
         self.clock.play();
     }
@@ -813,7 +836,7 @@ impl App {
             .sources
             .iter()
             .flatten()
-            .map(|s| s.decoder.info().duration - s.offset)
+            .map(|s| s.info.duration - s.offset)
             .fold(0.0_f64, f64::max)
             + self.master_shift;
         self.clock.set_duration(end);
@@ -826,7 +849,7 @@ impl App {
             .sources
             .iter()
             .flatten()
-            .map(|s| s.decoder.info().fps)
+            .map(|s| s.info.fps)
             .fold(0.0_f64, f64::max);
         if max_fps > 0.0 {
             max_fps
@@ -835,25 +858,37 @@ impl App {
         }
     }
 
-    /// Pull, for every source, the frame that should be on screen at the current
-    /// master time plus that source's offset.
+    /// For every source: send its decode worker the frame index for the current
+    /// master time plus that source's offset (skipping the send if it's the same
+    /// index already sent), then pick up whatever frame the worker has most recently
+    /// finished decoding. Never blocks — decode happens on each source's own
+    /// `FrameWorker` thread, so a slow reseek or a heavy 4K frame can't stall the UI.
     fn update_frames(&mut self) {
         let master = self.clock.now() - self.master_shift;
         for (slot, src) in self.sources.iter_mut().enumerate() {
             let Some(src) = src else { continue };
             let target = master + src.offset;
-            let duration = src.decoder.info().duration;
-            if target < 0.0 || target > duration {
+            if target < 0.0 || target > src.info.duration {
                 // Outside this source's own timeline — before its start (delayed by
                 // a negative offset) or past its end (it's shorter than others) —
                 // show black instead of freezing on the first/last frame.
                 src.current = None;
                 continue;
             }
-            match src.decoder.frame_at(target) {
-                Ok(Some(frame)) => src.current = Some(Arc::new(frame)),
-                Ok(None) => {} // end of stream: keep last frame
-                Err(e) => self.status = format!("{} decode error: {e}", SLOT_NAMES[slot]),
+            let idx = frame_index_at(target, src.info.fps);
+            if src.last_sent_index != Some(idx) {
+                src.worker.request(target);
+                src.last_sent_index = Some(idx);
+            }
+            // Pull the worker's latest frame every pass regardless of whether a
+            // request was just sent — a frame decoded between passes (its `wake`
+            // triggered this repaint) needs to be picked up even when this pass
+            // didn't itself send a new request.
+            if let Some(frame) = src.worker.take_frame() {
+                src.current = Some(frame);
+            }
+            if let Some(e) = src.worker.take_error() {
+                self.status = format!("{} decode error: {e}", SLOT_NAMES[slot]);
             }
         }
     }
@@ -1253,7 +1288,7 @@ impl eframe::App for App {
             // the `&mut self` calls in there, same as `pane_at` above.
             let video_rect_at = |slot: usize| -> Option<egui::Rect> {
                 let src = self.sources[slot].as_ref()?;
-                let info = src.decoder.info();
+                let info = &src.info;
                 let fit_within = match view_mode {
                     ViewMode::SideBySide => pane_at(slot),
                     ViewMode::Split => rect,
@@ -1381,7 +1416,7 @@ impl eframe::App for App {
                     continue;
                 }
                 let src = self.sources[slot].as_ref().unwrap();
-                let info = src.decoder.info();
+                let info = &src.info;
                 // Geometry comes from the stream dimensions, so the info bar stays
                 // anchored where the picture sits even when no frame is on screen.
                 // Fit is against the slot's own pane in `SideBySide`; in `Split`

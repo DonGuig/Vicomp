@@ -13,11 +13,13 @@
 //! `Decoder` implementations with no downstream changes.
 
 mod frame;
+mod threaded;
 pub mod ffmpeg_cli;
 pub mod probe;
 
 pub use frame::{ChromaSubsampling, ColorRange, ColorSpace, Frame, PixelFormat, PixelLayout};
 pub use probe::{default_prober, MediaInfoProber, Prober};
+pub use threaded::FrameWorker;
 
 use std::path::PathBuf;
 
