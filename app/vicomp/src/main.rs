@@ -314,8 +314,41 @@ fn parse_timecode(text: &str) -> Option<f64> {
 }
 
 fn main() -> eframe::Result {
+    let wgpu_options = eframe::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
+            // 10/12-bit sources need R16Unorm textures, which need this feature —
+            // request it only when the adapter actually supports it, so
+            // `request_device` never fails on hardware that doesn't (`App::new`
+            // reads back what was actually granted and clamps format selection to
+            // 8-bit if it wasn't).
+            device_descriptor: std::sync::Arc::new(|adapter| {
+                let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                    eframe::wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    eframe::wgpu::Limits::default()
+                };
+                let required_features = if adapter
+                    .features()
+                    .contains(eframe::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+                {
+                    eframe::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+                } else {
+                    eframe::wgpu::Features::empty()
+                };
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("vicomp wgpu device"),
+                    required_features,
+                    required_limits: eframe::wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits },
+                    ..Default::default()
+                }
+            }),
+            ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+        }),
+        ..Default::default()
+    };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title("Vicomp")
             .with_inner_size([1400.0, 720.0]),
@@ -365,6 +398,11 @@ struct App {
     ffmpeg_import_error: Option<String>,
     /// Metadata prober (MediaInfo, else ffmpeg fallback), resolved once at startup.
     prober: Option<Box<dyn Prober>>,
+    /// Whether the wgpu device actually granted `TEXTURE_FORMAT_16BIT_NORM` (`main`
+    /// only requests it when the adapter supports it, so this can be `false` on
+    /// unusual hardware). Clamps `PixelFormat::from_video_info` to 8-bit when unset,
+    /// since an `R16Unorm` texture can't be created without the feature.
+    supports_16bit: bool,
     status: String,
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
@@ -397,6 +435,13 @@ impl App {
             .as_ref()
             .expect("Vicomp requires the wgpu backend");
         let resources = CompositorResources::new(&render_state.device, render_state.target_format);
+        // `main`'s device_descriptor only requests TEXTURE_FORMAT_16BIT_NORM when the
+        // adapter supports it, so read back what was actually granted rather than
+        // assuming the request succeeded.
+        let supports_16bit = render_state
+            .device
+            .features()
+            .contains(eframe::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         render_state
             .renderer
             .write()
@@ -422,6 +467,7 @@ impl App {
             ffmpeg_delete_confirm: false,
             ffmpeg_import_error: None,
             prober,
+            supports_16bit,
             status,
             time_edit: String::new(),
             info_expanded: false,
@@ -453,7 +499,18 @@ impl App {
             self.ffmpeg_dialog_open = true;
             return;
         };
-        match FfmpegCliDecoder::open(tools, &path) {
+        // Probe first (MediaInfo) so its bit-depth/chroma-subsampling can choose the
+        // raw pipe format before ffmpeg is even spawned. The byte layout that comes
+        // back over the pipe is fixed entirely by the `-pix_fmt` *we* request, so a
+        // wrong/missing probe only costs precision (falls back to 8-bit 4:2:0),
+        // never a decode mismatch.
+        let probed = self.prober.as_ref().and_then(|p| p.probe(&path).ok());
+        let mut format =
+            probed.as_ref().map(vicomp_decode::PixelFormat::from_video_info).unwrap_or_default();
+        if !self.supports_16bit {
+            format.bits = 8;
+        }
+        match FfmpegCliDecoder::open(tools, &path, format) {
             Ok(dec) => {
                 let name = path
                     .file_name()
@@ -463,10 +520,7 @@ impl App {
                 // Metadata comes from the prober (MediaInfo); fall back to the
                 // decoder's own decode-geometry info when no prober is available or
                 // the probe fails, so the info bar always has valid numbers.
-                let info = self
-                    .prober
-                    .as_ref()
-                    .and_then(|p| p.probe(&path).ok())
+                let info = probed
                     .map(|mut info| {
                         // Keep decode-truth geometry authoritative if MediaInfo left
                         // any decode-critical field unknown (e.g. VFR with no fps).

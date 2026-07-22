@@ -16,7 +16,7 @@ mod frame;
 pub mod ffmpeg_cli;
 pub mod probe;
 
-pub use frame::{ColorRange, ColorSpace, Frame, PixelFormat};
+pub use frame::{ChromaSubsampling, ColorRange, ColorSpace, Frame, PixelFormat, PixelLayout};
 pub use probe::{default_prober, MediaInfoProber, Prober};
 
 use std::path::PathBuf;
@@ -160,7 +160,7 @@ impl Decoder for SyntheticDecoder {
             pts: t,
             width: w,
             height: h,
-            format: PixelFormat::Yuv420p,
+            format: PixelFormat::default(),
             range: ColorRange::default(),
             space: ColorSpace::default(),
             planes: vec![y, u, v],

@@ -7,15 +7,25 @@
 
 use std::sync::Arc;
 
-use vicomp_decode::{ColorRange, ColorSpace, Frame, PixelFormat};
+use vicomp_decode::{ColorRange, ColorSpace, Frame, PixelFormat, PixelLayout};
 
-/// Uniform block matching `Uniforms` in `shader.wgsl` (std140-compatible, 16 bytes).
+/// Uniform block matching `Uniforms` in `shader.wgsl` (std140-compatible, 32 bytes —
+/// std140 rounds struct size up to a multiple of 16).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     quad_scale: [f32; 2],
     range_full: u32,
     space_709: u32,
+    /// Multiplies each plane's normalized sample so 8/10/12-bit sources land in the
+    /// same 0..1 "8-bit-equivalent" domain before the range/matrix math runs: `1.0`
+    /// for `R8Unorm` planes (already /255), `65535.0 / (2^bits - 1)` for `R16Unorm`
+    /// planes (raw value is right-justified in the 16-bit word, so `R16Unorm`'s
+    /// implicit /65535 needs undoing up to the source's real bit depth).
+    depth_scale: f32,
+    /// 1 = planes are G,B,R (ffmpeg `gbrp*`) — shader skips the YUV matrix.
+    is_rgb: u32,
+    _pad: [u32; 2],
 }
 
 /// GPU textures, bind group, and uniforms for one source, sized to that source's
@@ -24,6 +34,9 @@ struct Uniforms {
 struct VideoSlot {
     width: u32,
     height: u32,
+    /// Plane layout/bit-depth of the resident textures — a change here (not just a
+    /// size change) forces reallocation, since it picks the texture format.
+    format: PixelFormat,
     y: wgpu::Texture,
     u: wgpu::Texture,
     v: wgpu::Texture,
@@ -144,12 +157,15 @@ impl CompositorResources {
         }
     }
 
-    fn ensure_slot(&mut self, device: &wgpu::Device, slot: usize, width: u32, height: u32) {
+    fn ensure_slot(&mut self, device: &wgpu::Device, slot: usize, width: u32, height: u32, format: PixelFormat) {
         if self.slots.len() <= slot {
             self.slots.resize_with(slot + 1, || None);
         }
         let needs_new = match &self.slots[slot] {
-            Some(s) => s.width != width || s.height != height,
+            // A format change (not just a size change) picks a different texture
+            // format (R8Unorm vs R16Unorm) and plane geometry, so it also forces
+            // reallocation.
+            Some(s) => s.width != width || s.height != height || s.format != format,
             None => true,
         };
         if needs_new {
@@ -160,27 +176,39 @@ impl CompositorResources {
                 &self.sampler,
                 width,
                 height,
+                format,
             ));
         }
     }
 
-    /// Upload a frame's planes into `slot`, (re)allocating textures on size change.
-    /// Skips the copy if the same pts is already resident.
+    /// Upload a frame's planes into `slot`, (re)allocating textures on size or
+    /// format change. Skips the copy if the same pts is already resident.
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: usize, frame: &Frame) {
-        debug_assert_eq!(frame.format, PixelFormat::Yuv420p);
-        self.ensure_slot(device, slot, frame.width, frame.height);
+        self.ensure_slot(device, slot, frame.width, frame.height, frame.format);
         let s = self.slots[slot].as_mut().expect("slot ensured above");
         if s.last_pts == Some(frame.pts) {
             return;
         }
-        let cw = frame.width.div_ceil(2);
-        let ch = frame.height.div_ceil(2);
-        write_plane(queue, &s.y, &frame.planes[0], frame.strides[0], frame.width, frame.height);
-        write_plane(queue, &s.u, &frame.planes[1], frame.strides[1], cw, ch);
-        write_plane(queue, &s.v, &frame.planes[2], frame.strides[2], cw, ch);
+        let dims = frame.format.plane_dims(frame.width, frame.height);
+        write_plane(queue, &s.y, &frame.planes[0], frame.strides[0], dims[0].0, dims[0].1);
+        write_plane(queue, &s.u, &frame.planes[1], frame.strides[1], dims[1].0, dims[1].1);
+        write_plane(queue, &s.v, &frame.planes[2], frame.strides[2], dims[2].0, dims[2].1);
         s.range_full = matches!(frame.range, ColorRange::Full) as u32;
         s.space_709 = matches!(frame.space, ColorSpace::Bt709) as u32;
         s.last_pts = Some(frame.pts);
+    }
+}
+
+/// Scale that undoes `R16Unorm`'s implicit `/65535` normalization down to the
+/// source's real bit depth, so an `R16Unorm` sample and an `R8Unorm` sample (which
+/// is already /255) land in the same 0..1 domain before the shader's range/matrix
+/// math runs. Raw 10/12-bit samples from ffmpeg (`*p10le`/`*p12le`/`gbrp*le`) are
+/// right-justified in the 16-bit word, i.e. in `0..2^bits-1`, not left-shifted.
+fn depth_scale(bits: u8) -> f32 {
+    if bits <= 8 {
+        1.0
+    } else {
+        65535.0 / ((1u32 << bits) - 1) as f32
     }
 }
 
@@ -192,9 +220,11 @@ impl VideoSlot {
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
+        format: PixelFormat,
     ) -> Self {
-        let cw = width.div_ceil(2);
-        let ch = height.div_ceil(2);
+        let dims = format.plane_dims(width, height);
+        let tex_format =
+            if format.bits <= 8 { wgpu::TextureFormat::R8Unorm } else { wgpu::TextureFormat::R16Unorm };
         let make = |w: u32, h: u32, label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -202,14 +232,14 @@ impl VideoSlot {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format: tex_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
         };
-        let y = make(width, height, "vicomp-y");
-        let u = make(cw, ch, "vicomp-u");
-        let v = make(cw, ch, "vicomp-v");
+        let y = make(dims[0].0, dims[0].1, "vicomp-y");
+        let u = make(dims[1].0, dims[1].1, "vicomp-u");
+        let v = make(dims[2].0, dims[2].1, "vicomp-v");
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vicomp-tex-bg"),
@@ -238,6 +268,7 @@ impl VideoSlot {
         Self {
             width,
             height,
+            format,
             y,
             u,
             v,
@@ -310,6 +341,9 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
                     quad_scale: self.quad_scale,
                     range_full: slot.range_full,
                     space_709: slot.space_709,
+                    depth_scale: depth_scale(slot.format.bits),
+                    is_rgb: matches!(slot.format.layout, PixelLayout::Gbr) as u32,
+                    _pad: [0; 2],
                 };
                 queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             }
@@ -349,7 +383,107 @@ pub fn fit_quad_scale(rect_aspect: f32, video_aspect: f32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vicomp_decode::Decoder;
+    use vicomp_decode::{ChromaSubsampling, Decoder};
+
+    /// Acquires a wgpu adapter/device for the headless GPU tests below, skipping
+    /// cleanly (`None`) when no adapter is available, or when `require_16bit` is set
+    /// and the adapter lacks `TEXTURE_FORMAT_16BIT_NORM` (needed by any test that
+    /// uploads a 10/12-bit `R16Unorm` plane).
+    fn test_device(require_16bit: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("no wgpu adapter — skipping");
+            return None;
+        };
+        let mut desc = wgpu::DeviceDescriptor::default();
+        if require_16bit {
+            if !adapter.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+                eprintln!("adapter lacks TEXTURE_FORMAT_16BIT_NORM — skipping");
+                return None;
+            }
+            desc.required_features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        }
+        Some(pollster::block_on(adapter.request_device(&desc)).expect("request_device"))
+    }
+
+    /// Renders `frame` (uploaded into slot 0) with the given `uniforms` onto an
+    /// `Rgba8Unorm` `width`×`height` offscreen target, and returns the RGBA bytes at
+    /// the center pixel. Used by the shader-branch tests below, which only need
+    /// coarse 8-bit structural comparisons — unlike `r16_texture_preserves_sub_8bit_precision`,
+    /// which needs the higher-precision `Rgba16Float` readback to see its much finer
+    /// difference.
+    fn render_center_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        res: &mut CompositorResources,
+        frame: &Frame,
+        uniforms: Uniforms,
+        width: u32,
+        height: u32,
+    ) -> [u8; 4] {
+        res.upload(device, queue, 0, frame);
+        queue.write_buffer(&res.slots[0].as_ref().unwrap().uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        let bytes_per_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shader-test-target"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shader-test-readback"),
+            size: (bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shader-test-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(&res.pipeline);
+            let slot = res.slots[0].as_ref().unwrap();
+            rp.set_bind_group(0, &slot.uniform_bind_group, &[]);
+            rp.set_bind_group(1, &slot.bind_group, &[]);
+            rp.draw(0..4, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+
+        let data = readback.slice(..).get_mapped_range();
+        let (cx, cy) = (width as usize / 2, height as usize / 2);
+        let idx = cy * bytes_per_row as usize + cx * 4;
+        [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]]
+    }
 
     #[test]
     fn fit_scale_letterboxes_correctly() {
@@ -372,16 +506,7 @@ mod tests {
         const W: u32 = 64; // 64*4 = 256-byte rows → satisfies copy alignment.
         const H: u32 = 48;
 
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        else {
-            eprintln!("no wgpu adapter — skipping headless render test");
-            return;
-        };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("request_device");
+        let Some((device, queue)) = test_device(false) else { return };
 
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut res = CompositorResources::new(&device, format);
@@ -390,7 +515,14 @@ mod tests {
         let frame = dec.frame_at(0.0).unwrap().unwrap();
         res.upload(&device, &queue, 0, &frame);
 
-        let uniforms = Uniforms { quad_scale: [1.0, 1.0], range_full: 0, space_709: 1 };
+        let uniforms = Uniforms {
+            quad_scale: [1.0, 1.0],
+            range_full: 0,
+            space_709: 1,
+            depth_scale: 1.0,
+            is_rgb: 0,
+            _pad: [0; 2],
+        };
         queue.write_buffer(
             &res.slots[0].as_ref().unwrap().uniform_buffer,
             0,
@@ -480,5 +612,279 @@ mod tests {
         // A real converted image has bright pixels and varies across the frame.
         assert!(max_val > 30, "image too dark — draw likely failed (max={max_val})");
         assert!(max_val != min_val, "image is flat — no gradient rendered");
+    }
+
+    /// Proves 10/12-bit precision genuinely survives the whole
+    /// decode → `R16Unorm` texture → shader pipeline, rather than being silently
+    /// truncated somewhere along the way (e.g. an accidental `R8Unorm` texture, or a
+    /// `depth_scale` bug). Two synthetic 12-bit frames whose Y plane differs *only*
+    /// in the low 4 bits — the same value when truncated to the top 8 bits, so an
+    /// 8-bit pipeline would render them identically — are rendered and must come out
+    /// measurably different.
+    ///
+    /// Reads back through an `Rgba16Float` target rather than the usual
+    /// `Rgba8Unorm`: the largest possible low-4-bit gap (15/4095) is *smaller* than
+    /// one `Rgba8Unorm` output step (4095/255 ≈ 16), so an 8-bit readback target
+    /// could crush the very difference this test exists to detect, independent of
+    /// whether the pipeline actually preserved it. (`Rgba16Unorm` would be a more
+    /// direct match for the source's own normalization, but isn't a renderable
+    /// color-attachment format on this backend; `Rgba16Float` is renderable with no
+    /// extra feature request and has more than enough precision here. Shader output
+    /// is always clamped to `>= 0`, so comparing the two frames' raw half-float bit
+    /// patterns directly — without decoding them — is valid: IEEE-754 bit-pattern
+    /// ordering matches value ordering for non-negative floats.)
+    ///
+    /// Skips cleanly where no adapter is available (matches the test above) or where
+    /// the adapter lacks `TEXTURE_FORMAT_16BIT_NORM`, needed for the source frames'
+    /// `R16Unorm` YUV planes.
+    #[test]
+    fn r16_texture_preserves_sub_8bit_precision() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+
+        let Some((device, queue)) = test_device(true) else { return };
+
+        let target_format = wgpu::TextureFormat::Rgba16Float;
+        let mut res = CompositorResources::new(&device, target_format);
+
+        let fmt = PixelFormat { layout: PixelLayout::Yuv(ChromaSubsampling::C420), bits: 12 };
+        let make_frame = |pts: f64, y_val: u16| -> Frame {
+            let dims = fmt.plane_dims(W, H);
+            let planes: Vec<Vec<u8>> = dims
+                .iter()
+                .enumerate()
+                .map(|(i, &(pw, ph))| {
+                    let val: u16 = if i == 0 { y_val } else { 2048 }; // neutral chroma (mid-gray)
+                    (0..pw as usize * ph as usize).flat_map(|_| val.to_le_bytes()).collect()
+                })
+                .collect();
+            let strides = dims.map(|(w, _)| w as usize * 2).to_vec();
+            Frame { pts, width: W, height: H, format: fmt, range: ColorRange::Full, space: ColorSpace::Bt709, planes, strides }
+        };
+
+        // Same top 8 bits (2048 >> 4 == 2063 >> 4 == 128) — only the low 4 bits differ.
+        let lo = make_frame(0.0, 2048);
+        let hi = make_frame(1.0, 2063);
+
+        // Renders `frame` and returns the red channel at the center pixel — the
+        // whole frame is flat, so any interior pixel is representative.
+        let render_center_red16 = |res: &mut CompositorResources, frame: &Frame| -> u16 {
+            res.upload(&device, &queue, 0, frame);
+            let uniforms = Uniforms {
+                quad_scale: [1.0, 1.0],
+                range_full: 1,
+                space_709: 1,
+                depth_scale: depth_scale(frame.format.bits),
+                is_rgb: 0,
+                _pad: [0; 2],
+            };
+            queue.write_buffer(
+                &res.slots[0].as_ref().unwrap().uniform_buffer,
+                0,
+                bytemuck::bytes_of(&uniforms),
+            );
+
+            let bytes_per_row = W as usize * 8; // Rgba16Float: 4 channels * 2 bytes.
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("precision-test-target"),
+                size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("precision-test-readback"),
+                size: (bytes_per_row * H as usize) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("precision-test-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&res.pipeline);
+                let slot = res.slots[0].as_ref().unwrap();
+                rp.set_bind_group(0, &slot.uniform_bind_group, &[]);
+                rp.set_bind_group(1, &slot.bind_group, &[]);
+                rp.draw(0..4, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row as u32),
+                        rows_per_image: Some(H),
+                    },
+                },
+                wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+
+            readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+
+            let data = readback.slice(..).get_mapped_range();
+            let (cx, cy) = (W as usize / 2, H as usize / 2);
+            let idx = cy * bytes_per_row + cx * 8;
+            // Raw f16 bit pattern, deliberately not decoded — see the doc comment
+            // above on why comparing bit patterns directly is valid here.
+            u16::from_le_bytes([data[idx], data[idx + 1]])
+        };
+
+        let red_lo = render_center_red16(&mut res, &lo);
+        let red_hi = render_center_red16(&mut res, &hi);
+        eprintln!("12-bit precision test: red_lo bits={red_lo:#06x} red_hi bits={red_hi:#06x}");
+        assert_ne!(
+            red_lo, red_hi,
+            "12-bit low-order bits were lost somewhere in decode/upload/shader — a value \
+             differing only in the bottom 4 bits rendered identically"
+        );
+    }
+
+    /// Builds a flat, single-pts `Frame` at 64×48 with one raw byte value per plane
+    /// (`plane_vals[i]` fills `planes[i]` entirely) — shared by the two shader-branch
+    /// tests below, which only care about coarse per-plane values, not real content.
+    fn flat_frame(format: PixelFormat, plane_vals: [u8; 3]) -> Frame {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let dims = format.plane_dims(W, H);
+        let planes: Vec<Vec<u8>> =
+            dims.iter().zip(plane_vals).map(|(&(w, h), v)| vec![v; w as usize * h as usize]).collect();
+        let strides = dims.map(|(w, _)| w as usize).to_vec();
+        Frame { pts: 0.0, width: W, height: H, format, range: ColorRange::Full, space: ColorSpace::Bt709, planes, strides }
+    }
+
+    /// Proves the shader's `is_rgb == 1u` (GBR/RGB) branch is actually reachable and
+    /// maps ffmpeg's G,B,R plane order (planes 0/1/2 — see [`PixelLayout::Gbr`]'s doc
+    /// comment) onto output R,G,B correctly. This path had no test coverage at all
+    /// before: distinct values per plane prove both "the branch executes" (output
+    /// isn't the placeholder black clear color) and "the mapping is right" (each
+    /// output channel matches its *own* source plane, not some other one — a swapped
+    /// mapping would still pass a weaker "isn't black" check).
+    #[test]
+    fn gbr_layout_maps_planes_to_rgb_correctly() {
+        let Some((device, queue)) = test_device(false) else { return };
+        let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        let fmt = PixelFormat { layout: PixelLayout::Gbr, bits: 8 };
+        let frame = flat_frame(fmt, [200, 50, 100]); // G=200, B=50, R=100
+
+        let uniforms = Uniforms { quad_scale: [1.0, 1.0], range_full: 1, space_709: 1, depth_scale: 1.0, is_rgb: 1, _pad: [0; 2] };
+        let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, 64, 48);
+        eprintln!("GBR mapping test: rgba={rgba:?}");
+
+        // +-2 tolerance for 8-bit rounding through sampling/blend.
+        let close = |a: u8, b: u8| (a as i16 - b as i16).abs() <= 2;
+        assert!(close(rgba[0], 100), "R channel should come from the R plane (100), got {}", rgba[0]);
+        assert!(close(rgba[1], 200), "G channel should come from the G plane (200), got {}", rgba[1]);
+        assert!(close(rgba[2], 50), "B channel should come from the B plane (50), got {}", rgba[2]);
+    }
+
+    /// Proves the shader's `space_709 == 0u` (BT.601) branch is reachable and
+    /// produces a genuinely different result from BT.709 for the same input — this
+    /// branch had no test coverage at all before (both other render tests use
+    /// BT.709). Doesn't check the BT.601 coefficients against a reference
+    /// implementation (out of scope here); only that the uniform actually selects a
+    /// different code path rather than being a dead/no-op branch.
+    #[test]
+    fn space_709_uniform_selects_a_different_matrix() {
+        let Some((device, queue)) = test_device(false) else { return };
+        let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        // Y mid-gray, Cb/Cr pushed off-neutral: both matrices agree at neutral
+        // chroma (cb == cr == 0), so this is needed for the coefficient
+        // differences to actually show up in the output.
+        let frame = flat_frame(PixelFormat::default(), [128, 200, 70]); // Y, U(Cb), V(Cr)
+
+        let base = Uniforms { quad_scale: [1.0, 1.0], range_full: 1, space_709: 1, depth_scale: 1.0, is_rgb: 0, _pad: [0; 2] };
+        let rgba_709 = render_center_rgba8(&device, &queue, &mut res, &frame, base, 64, 48);
+        let rgba_601 = render_center_rgba8(&device, &queue, &mut res, &frame, Uniforms { space_709: 0, ..base }, 64, 48);
+        eprintln!("space_709 branch test: bt709={rgba_709:?} bt601={rgba_601:?}");
+        assert_ne!(
+            rgba_709, rgba_601,
+            "space_709 uniform didn't change the rendered color — the BT.601 branch may be dead code"
+        );
+    }
+
+    /// Renders a real, format-verified clip through the *entire* pipeline — MediaInfo
+    /// probe → `PixelFormat::from_video_info` → `FfmpegCliDecoder` → GPU texture
+    /// upload → shader — proving the 4:2:2/4:4:4 real-world path (never exercised by
+    /// the synthetic tests above, which only cover 4:2:0 and flat single-plane-value
+    /// frames) actually renders without error and produces a plausible,
+    /// non-degenerate color. Skips cleanly if the env var, ffmpeg, mediainfo, or a
+    /// suitable adapter aren't available — same pattern as
+    /// `crates/vicomp-decode/tests/ffmpeg_decode.rs`'s format-verification tests,
+    /// which this complements (those prove decode; this proves decode *and* render).
+    fn render_real_clip(env_var: &str) {
+        let Some(clip) = std::env::var_os(env_var) else {
+            eprintln!("{env_var} not set — skipping real-clip render test");
+            return;
+        };
+        let Some(tools) = vicomp_decode::ffmpeg_cli::FfmpegTools::locate() else {
+            eprintln!("ffmpeg not found on PATH — skipping real-clip render test");
+            return;
+        };
+        let Some(prober) = vicomp_decode::default_prober() else {
+            eprintln!("mediainfo not found on PATH — skipping real-clip render test");
+            return;
+        };
+        let Some((device, queue)) = test_device(true) else { return };
+        let clip = std::path::PathBuf::from(clip);
+
+        let info = prober.probe(&clip).expect("mediainfo probe");
+        let format = PixelFormat::from_video_info(&info);
+        eprintln!("{env_var}: rendering as {format:?}");
+
+        let mut dec = vicomp_decode::ffmpeg_cli::FfmpegCliDecoder::open(tools, &clip, format).expect("open+probe");
+        let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0");
+
+        let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let uniforms = Uniforms {
+            quad_scale: [1.0, 1.0],
+            range_full: matches!(frame.range, ColorRange::Full) as u32,
+            space_709: matches!(frame.space, ColorSpace::Bt709) as u32,
+            depth_scale: depth_scale(format.bits),
+            is_rgb: matches!(format.layout, PixelLayout::Gbr) as u32,
+            _pad: [0; 2],
+        };
+        let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, frame.width, frame.height);
+        eprintln!("{env_var}: center pixel rgba={rgba:?}");
+        assert_ne!(rgba, [0, 0, 0, 255], "{env_var}: rendered center pixel is pure black — render likely failed");
+    }
+
+    #[test]
+    fn renders_real_422_10bit_clip() {
+        render_real_clip("VICOMP_TEST_CLIP_422_10B");
+    }
+
+    #[test]
+    fn renders_real_444_12bit_clip() {
+        render_real_clip("VICOMP_TEST_CLIP_444_12B");
     }
 }

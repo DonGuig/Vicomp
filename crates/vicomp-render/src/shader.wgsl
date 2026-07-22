@@ -1,13 +1,17 @@
-// YUV(4:2:0) → RGB conversion + aspect-fit quad.
+// YUV → RGB conversion (or a straight GBR passthrough for RGB sources) + aspect-fit
+// quad. Chroma subsampling (4:2:0/4:2:2/4:4:4) is invisible here — it only changes
+// the U/V texture dimensions the Rust side binds, not this shader's math.
 //
 // The quad is generated from the vertex index (no vertex buffer). `quad_scale`
 // letterboxes the video inside its egui rect; the area outside the quad is left
 // as whatever egui already painted (a dark panel background).
 
 struct Uniforms {
-    quad_scale : vec2<f32>,
-    range_full : u32,   // 0 = limited (16..235), 1 = full (0..255)
-    space_709  : u32,   // 0 = BT.601, 1 = BT.709
+    quad_scale  : vec2<f32>,
+    range_full  : u32,   // 0 = limited (16..235), 1 = full (0..255)
+    space_709   : u32,   // 0 = BT.601, 1 = BT.709
+    depth_scale : f32,   // undoes R16Unorm's /65535 down to the source's real bit depth
+    is_rgb      : u32,   // 1 = planes are G,B,R (ffmpeg gbrp*) — skip the YUV matrix
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
@@ -41,13 +45,23 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
 
 @fragment
 fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
-    let y_raw = textureSample(tex_y, samp, in.uv).r;
-    let u_raw = textureSample(tex_u, samp, in.uv).r;
-    let v_raw = textureSample(tex_v, samp, in.uv).r;
+    // depth_scale undoes R16Unorm's /65535 down to the source's real bit depth, so
+    // 8/10/12-bit planes all land in the same "normalized to own max" 0..1 domain
+    // the range/matrix math below already assumes (16/255, 219/255, etc. are
+    // fractions of full range, not tied to 8 bits specifically).
+    let p0 = textureSample(tex_y, samp, in.uv).r * u.depth_scale;
+    let p1 = textureSample(tex_u, samp, in.uv).r * u.depth_scale;
+    let p2 = textureSample(tex_v, samp, in.uv).r * u.depth_scale;
 
-    var y = y_raw;
-    var cb = u_raw - 0.5;
-    var cr = v_raw - 0.5;
+    if (u.is_rgb == 1u) {
+        // ffmpeg's gbrp* plane order is G, B, R (planes 0/1/2), and full-range —
+        // no YUV matrix needed.
+        return vec4<f32>(clamp(vec3<f32>(p2, p0, p1), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    var y = p0;
+    var cb = p1 - 0.5;
+    var cr = p2 - 0.5;
 
     if (u.range_full == 0u) {
         // Expand limited range to full.

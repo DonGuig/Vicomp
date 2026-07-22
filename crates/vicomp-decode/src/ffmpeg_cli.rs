@@ -1,5 +1,6 @@
-//! Decode via a **user-supplied** `ffmpeg` binary by piping raw `yuv420p` frames
-//! from its stdout. This backend links no FFmpeg code and ships no FFmpeg binary —
+//! Decode via a **user-supplied** `ffmpeg` binary by piping raw frames (in a
+//! [`PixelFormat`] chosen by the caller — see [`FfmpegCliDecoder::open`]) from its
+//! stdout. This backend links no FFmpeg code and ships no FFmpeg binary —
 //! it just executes whatever `ffmpeg` the user has installed, which is the core
 //! of Vicomp's licensing posture. Opening a stream first parses `ffmpeg -i`'s
 //! diagnostics (below) to learn the frame geometry needed to size the raw pipe;
@@ -16,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 
 use vicomp_core::{frame_index_at, frame_start_pts, Seconds, VideoInfo};
 
-use crate::{DecodeError, Frame};
+use crate::{ColorRange, ColorSpace, DecodeError, Frame, PixelFormat};
 
 /// Reading forward more than this many frames to reach a target triggers a reseek
 /// (respawn) instead, since decoding-and-discarding that many frames is slower.
@@ -192,7 +193,10 @@ pub struct FfmpegCliDecoder {
     tools: FfmpegTools,
     media: PathBuf,
     info: VideoInfo,
-    /// Bytes per decoded `yuv420p` frame.
+    /// Raw pipe format requested from ffmpeg — chosen by the caller (typically from
+    /// MediaInfo via [`PixelFormat::from_video_info`]) before the decoder is opened.
+    format: PixelFormat,
+    /// Bytes per decoded frame at `format`.
     frame_bytes: usize,
     child: Option<Child>,
     reader: Option<BufReader<std::process::ChildStdout>>,
@@ -204,16 +208,17 @@ pub struct FfmpegCliDecoder {
 
 impl FfmpegCliDecoder {
     /// Probe and prepare a decoder. `ffmpeg` is not spawned until the first frame
-    /// is requested.
-    pub fn open(tools: FfmpegTools, media: impl Into<PathBuf>) -> Result<Self, DecodeError> {
+    /// is requested. `format` selects the raw `-pix_fmt` requested from ffmpeg —
+    /// pass [`PixelFormat::default`] to always get 8-bit yuv420p.
+    pub fn open(tools: FfmpegTools, media: impl Into<PathBuf>, format: PixelFormat) -> Result<Self, DecodeError> {
         let media = media.into();
         let info = probe(&tools, &media)?;
-        let (w, h) = (info.width as usize, info.height as usize);
-        let frame_bytes = w * h + 2 * (w.div_ceil(2) * h.div_ceil(2));
+        let frame_bytes = format.frame_bytes(info.width, info.height);
         Ok(Self {
             tools,
             media,
             info,
+            format,
             frame_bytes,
             child: None,
             reader: None,
@@ -235,7 +240,7 @@ impl FfmpegCliDecoder {
             .args([
                 "-an",
                 "-f", "rawvideo",
-                "-pix_fmt", "yuv420p",
+                "-pix_fmt", self.format.ffmpeg_pix_fmt(),
                 "-vsync", "passthrough",
                 "-",
             ])
@@ -273,8 +278,16 @@ impl FfmpegCliDecoder {
         match reader.read_exact(&mut buf) {
             Ok(()) => {
                 let pts = frame_start_pts(self.next_index, self.info.fps);
-                let frame = Frame::from_yuv420p(pts, self.info.width, self.info.height, &buf)
-                    .ok_or_else(|| DecodeError::Decode("short frame from ffmpeg".into()))?;
+                let frame = Frame::from_planar(
+                    pts,
+                    self.info.width,
+                    self.info.height,
+                    self.format,
+                    ColorRange::default(),
+                    ColorSpace::default(),
+                    &buf,
+                )
+                .ok_or_else(|| DecodeError::Decode("short frame from ffmpeg".into()))?;
                 self.current = Some((self.next_index, frame.clone()));
                 self.next_index += 1;
                 Ok(Some(frame))
