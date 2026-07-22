@@ -868,10 +868,28 @@ impl App {
         for (slot, src) in self.sources.iter_mut().enumerate() {
             let Some(src) = src else { continue };
             let target = master + src.offset;
-            if target < 0.0 || target > src.info.duration {
-                // Outside this source's own timeline — before its start (delayed by
-                // a negative offset) or past its end (it's shorter than others) —
-                // show black instead of freezing on the first/last frame.
+            if target > src.info.duration {
+                // Past this source's own end (it's shorter than others) — show
+                // black instead of freezing on the last frame.
+                src.current = None;
+                continue;
+            }
+            if target < 0.0 {
+                // Before this source's own start (delayed by a negative offset) —
+                // show black, but still pre-warm the decoder at frame 0 (once; the
+                // `last_sent_index` guard below prevents resending every repaint)
+                // so its ffmpeg process is already spawned and seeked by the time
+                // playback actually reaches this source's start. Without this, the
+                // first-ever request lands exactly when the timeline crosses in,
+                // which is a cold spawn+seek — the same catch-up stutter as a
+                // mid-playback rewind, just triggered by starting instead of seeking.
+                if src.last_sent_index != Some(0) {
+                    src.worker.request(0.0);
+                    src.last_sent_index = Some(0);
+                }
+                if let Some(e) = src.worker.take_error() {
+                    self.status = format!("{} decode error: {e}", SLOT_NAMES[slot]);
+                }
                 src.current = None;
                 continue;
             }
@@ -883,7 +901,9 @@ impl App {
             // Pull the worker's latest frame every pass regardless of whether a
             // request was just sent — a frame decoded between passes (its `wake`
             // triggered this repaint) needs to be picked up even when this pass
-            // didn't itself send a new request.
+            // didn't itself send a new request. If this source was just pre-warmed
+            // above, its frame 0 is very likely already sitting here, ready — no
+            // decode latency at all right at the crossing point.
             if let Some(frame) = src.worker.take_frame() {
                 src.current = Some(frame);
             }
