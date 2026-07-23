@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
+use vicomp_audio::{db_to_gain, ActiveSource, AudioEngine, MIN_DB};
 use vicomp_core::{frame_index_at, PlaybackClock, Seconds, VideoInfo, ViewMode};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools, FfmpegVersion};
 use vicomp_decode::{default_prober, Decoder, Frame, FrameWorker, Prober};
@@ -363,6 +364,52 @@ fn main() -> eframe::Result {
     eframe::run_native("Vicomp", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
+/// Paint a line-style loudspeaker icon (cone + three sound waves) inside `rect`,
+/// centered and aspect-preserved. When `slashed`, a diagonal bar is drawn across it
+/// (the "sound off" variant). `color` carries state: bright for on/off, greyed when
+/// the source has no audio track. Hand-drawn rather than a font glyph so it matches
+/// the app's other custom overlay controls at any size.
+fn paint_sound_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32, slashed: bool) {
+    // Map a unit [0,1]² design box onto the largest centered square that fits.
+    let size = rect.width().min(rect.height());
+    let origin = rect.center() - egui::vec2(size / 2.0, size / 2.0);
+    let p = |x: f32, y: f32| origin + egui::vec2(x * size, y * size);
+    let sw = (size * 0.0675).max(1.0);
+    let stroke = egui::Stroke::new(sw, color);
+
+    // Speaker: rectangular back + triangular cone, as a closed outline.
+    let cone = vec![
+        p(0.06, 0.40),
+        p(0.24, 0.40),
+        p(0.44, 0.19),
+        p(0.44, 0.81),
+        p(0.24, 0.60),
+        p(0.06, 0.60),
+    ];
+    painter.add(egui::Shape::closed_line(cone, stroke));
+
+    // Three concentric waves opening to the right of the cone mouth.
+    let center = p(0.44, 0.50);
+    for &r in &[0.15f32, 0.25, 0.35] {
+        let radius = r * size;
+        let pts: Vec<egui::Pos2> = (0..=16)
+            .map(|i| {
+                // Sweep ~±52° about the +x axis (y is down, but the arc is symmetric).
+                let t = -0.92 + (i as f32 / 16.0) * 1.84;
+                center + egui::vec2(t.cos() * radius, t.sin() * radius)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+
+    if slashed {
+        painter.add(egui::Shape::line_segment(
+            [p(0.85, 0.11), p(0.15, 0.89)],
+            egui::Stroke::new(sw * 1.15, color),
+        ));
+    }
+}
+
 /// One loaded video: its decode worker, the frame currently on screen, and its
 /// alignment offset on the master timeline (see `PlaybackClock::source_pts`).
 struct Source {
@@ -381,6 +428,11 @@ struct Source {
     path: PathBuf,
     current: Option<Arc<Frame>>,
     offset: Seconds,
+    /// Per-source output volume in decibels, adjusted from the hover panel under
+    /// this pane's speaker toggle. `MIN_DB` (the slider's bottom) means −∞ / muted.
+    /// Only heard when this source is the audio-active one; kept per-source so
+    /// switching which pane you hear preserves each one's level.
+    volume_db: f32,
     /// Value shown in the offset drag control. Applied to `offset` only when the
     /// drag ends — retargeting the decoder at every intermediate value would
     /// force a re-seek per mouse move and make playback stagger.
@@ -445,6 +497,16 @@ struct App {
     split: f32,
     /// Whether the toolbar's view-mode dropdown is open.
     view_mode_menu_open: bool,
+    /// Audio output, slaved to the clock. `None` if no output device was available
+    /// at startup — the app then just runs silently.
+    audio: Option<AudioEngine>,
+    /// Which slot's audio is routed to output, or `None` for all-muted. Exactly one
+    /// pane is audible at a time (audio solo); clicking the active pane's speaker
+    /// mutes everything.
+    audio_active_slot: Option<usize>,
+    /// Per-slot latch keeping a pane's volume panel open while its slider is being
+    /// dragged, even if the pointer strays off the panel mid-drag.
+    vol_active: [bool; 2],
 }
 
 impl App {
@@ -498,6 +560,9 @@ impl App {
             view_mode: ViewMode::default(),
             split: 0.5,
             view_mode_menu_open: false,
+            audio: AudioEngine::new(),
+            audio_active_slot: None,
+            vol_active: [false, false],
         }
     }
 
@@ -580,6 +645,7 @@ impl App {
             path,
             current: None,
             offset: 0.0,
+            volume_db: 0.0,
             offset_edit: 0.0,
             last_sent_index: None,
         });
@@ -967,6 +1033,47 @@ impl App {
             }
         }
     }
+
+    /// Drive the audio engine to match the clock and the current audio selection.
+    /// Called once per frame after `update_frames`. Audio slaves to the same
+    /// per-source position the video uses (`clock.now() - master_shift + offset`)
+    /// and plays only at 1× while playing; the engine handles the actual streaming
+    /// and re-locking on its own thread.
+    fn sync_audio(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        // Resolve the audible source into owned parameters first, so the borrows of
+        // `self.sources`/`self.clock`/`self.ffmpeg` end before we take `&mut self.audio`.
+        let ffmpeg_path = self.ffmpeg.as_ref().map(|f| f.tools.ffmpeg.clone());
+        let playing_1x = self.clock.is_playing() && (self.clock.rate() - 1.0).abs() < 1e-9;
+        let master = self.clock.now() - self.master_shift;
+        let mut active = None;
+        let mut expected = 0.0;
+        let mut gain = 0.0;
+        // Muted unless the active source is loaded, has audio, and the master time
+        // falls within that source's own timeline. Outside its bounds the picture is
+        // "video out of bounds" (black), so the audio must be silent too — clamping
+        // to the start/end here instead would make the engine re-seek to that fixed
+        // point every frame, replaying the same few milliseconds in a loop.
+        let mut in_bounds = false;
+        if let (Some(slot), Some(ffmpeg)) = (self.audio_active_slot, ffmpeg_path) {
+            if let Some(src) = self.sources[slot].as_ref() {
+                if src.info.has_audio {
+                    let target = master + src.offset;
+                    // A 0/unknown duration means "no known end", so only floor at 0.
+                    let past_end = src.info.duration > 0.0 && target > src.info.duration;
+                    in_bounds = target >= 0.0 && !past_end;
+                    expected = target.max(0.0);
+                    gain = db_to_gain(src.volume_db);
+                    active = Some(ActiveSource { slot, media: src.path.clone(), ffmpeg });
+                }
+            }
+        }
+        // Out of bounds keeps the source selected (no ffmpeg teardown thrash) but
+        // silent and position-frozen; it re-locks when the timeline crosses back in.
+        self.audio.as_mut().unwrap().update(active, expected, playing_1x && in_bounds, gain);
+    }
 }
 
 impl eframe::App for App {
@@ -993,6 +1100,7 @@ impl eframe::App for App {
         }
 
         self.update_frames();
+        self.sync_audio();
 
         egui::Panel::top("toolbar").show(root, |ui| {
             // Both toolbar rows (transport controls, seek/timecode) are scaled up
@@ -1560,6 +1668,11 @@ impl eframe::App for App {
                 let mut toggle_settings = false;
                 let mut pending_offset_edit: Option<Seconds> = None;
                 let mut pending_offset_commit = false;
+                // Audio controls (deferred, like the offset ones): the speaker toggle
+                // solos/mutes this pane, and its hover panel sets this source's volume.
+                let mut toggle_audio = false;
+                let mut pending_volume_db: Option<f32> = None;
+                let mut pending_vol_active: Option<bool> = None;
                 // Both corner buttons share one `margin`, used both as their
                 // distance from `anchor`'s edges and as the minimum gap between
                 // them — so as `anchor` narrows (e.g. the split divider dragged
@@ -1711,6 +1824,126 @@ impl eframe::App for App {
                                 });
                             },
                         );
+                    }
+                }
+
+                // Speaker toggle, stacked under the gear in the top-right corner:
+                // solos this pane's audio (or mutes all if it's already the active
+                // one). The audible pane keeps its speaker shown even off-hover so
+                // there's always a visible indicator of which sound you're hearing;
+                // hidden while the gear popup is open, since that drops into the same
+                // spot. Greyed and inert for sources with no audio track.
+                let speaker_rect = egui::Rect::from_min_size(
+                    anchor.right_top() + egui::vec2(-margin - gear_w, margin + 24.0 + 6.0),
+                    egui::vec2(gear_w, 24.0),
+                );
+                let is_active = self.audio_active_slot == Some(slot);
+                // Shown only while hovering this pane (like the replace/gear buttons),
+                // plus while its own volume slider is mid-drag so it isn't yanked away.
+                let show_speaker = !dragging_divider
+                    && has_room_for_gear
+                    && !self.settings_open[slot]
+                    && (ui.rect_contains_pointer(anchor) || self.vol_active[slot]);
+                if show_speaker {
+                    let has_audio = src.info.has_audio;
+                    // Colour carries state; the slash marks "sound off" (this pane is
+                    // not the audible one, or it has no track to play).
+                    let color = if !has_audio {
+                        egui::Color32::from_gray(110)
+                    } else if is_active {
+                        egui::Color32::from_gray(235)
+                    } else {
+                        egui::Color32::from_gray(200)
+                    };
+                    let slashed = !is_active;
+                    // Backing chip, then the hand-drawn icon on top, matching the
+                    // gear/replace buttons' look.
+                    ui.painter()
+                        .rect_filled(speaker_rect, 4.0, egui::Color32::from_black_alpha(130));
+                    let resp = ui.interact(
+                        speaker_rect,
+                        ui.id().with(("audio_speaker", slot)),
+                        egui::Sense::click(),
+                    );
+                    paint_sound_icon(ui.painter(), speaker_rect.shrink(3.0), color, slashed);
+                    if has_audio {
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                speaker_rect,
+                                4.0,
+                                egui::Stroke::new(1.0, egui::Color32::WHITE),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            toggle_audio = true;
+                        }
+                    }
+
+                    // Volume panel, revealed while the pointer is over the speaker or
+                    // the panel, or while its slider is being dragged. Independent of
+                    // the gear popup — volume lives here, not in the gear settings.
+                    let panel_rect = egui::Rect::from_min_size(
+                        egui::pos2(speaker_rect.right() - 168.0, speaker_rect.bottom() + 4.0),
+                        egui::vec2(168.0, 46.0),
+                    );
+                    let show_panel = src.info.has_audio
+                        && (ui.rect_contains_pointer(speaker_rect)
+                            || ui.rect_contains_pointer(panel_rect)
+                            || self.vol_active[slot]);
+                    if show_panel {
+                        ui.painter()
+                            .rect_filled(panel_rect, 4.0, egui::Color32::from_black_alpha(210));
+                        ui.painter().rect_stroke(
+                            panel_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(panel_rect.shrink(6.0)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new("Volume")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(210)),
+                                );
+                                ui.horizontal(|ui| {
+                                    // MIN_DB (slider bottom) reads as −∞; both the
+                                    // slider and the numeric field edit the same dB
+                                    // value, committed via the deferred write below.
+                                    let mut db = src.volume_db;
+                                    let fmt = |v: f64, _: std::ops::RangeInclusive<usize>| {
+                                        if v <= MIN_DB as f64 {
+                                            "−∞ dB".to_string()
+                                        } else {
+                                            format!("{v:.1} dB")
+                                        }
+                                    };
+                                    let s = ui.add(
+                                        egui::Slider::new(&mut db, MIN_DB..=12.0).show_value(false),
+                                    );
+                                    let d = ui.add(
+                                        egui::DragValue::new(&mut db)
+                                            .range(MIN_DB..=12.0)
+                                            .speed(0.5)
+                                            .custom_formatter(fmt),
+                                    );
+                                    if db != src.volume_db {
+                                        pending_volume_db = Some(db);
+                                    }
+                                    // Latch the panel open across a drag even if the
+                                    // pointer strays off it.
+                                    let editing = s.dragged() || d.dragged() || s.has_focus() || d.has_focus();
+                                    pending_vol_active = Some(editing);
+                                });
+                            },
+                        );
+                    } else if self.vol_active[slot] {
+                        // Not shown and not editing: clear the latch.
+                        pending_vol_active = Some(false);
                     }
                 }
                 if drop_hover {
@@ -1894,6 +2127,20 @@ impl eframe::App for App {
                 }
                 if toggle_settings {
                     self.settings_open[slot] ^= true;
+                }
+                if toggle_audio {
+                    // Solo this pane, or mute all if it was already the active one.
+                    self.audio_active_slot = if self.audio_active_slot == Some(slot) {
+                        None
+                    } else {
+                        Some(slot)
+                    };
+                }
+                if let Some(v) = pending_volume_db {
+                    self.sources[slot].as_mut().unwrap().volume_db = v;
+                }
+                if let Some(a) = pending_vol_active {
+                    self.vol_active[slot] = a;
                 }
                 if let Some(new_edit) = pending_offset_edit {
                     self.sources[slot].as_mut().unwrap().offset_edit = new_edit;

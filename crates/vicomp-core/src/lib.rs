@@ -27,6 +27,10 @@ pub struct VideoInfo {
     pub duration: Seconds,
     /// Human-readable codec name (e.g. "prores", "h264"), for UI + backend choice.
     pub codec: String,
+    /// Whether the source carries at least one audio stream. Drives whether the
+    /// UI lets you route this source's audio to output (the speaker toggle is
+    /// disabled for sources with none). Defaults to `false` when unknown.
+    pub has_audio: bool,
     /// Container/wrapper format (e.g. "MPEG-4", "Matroska", "MXF").
     pub container: Option<String>,
     /// Codec profile as reported, e.g. "High", "422 Profile". MediaInfo reports
@@ -66,6 +70,7 @@ impl VideoInfo {
             fps,
             duration,
             codec: codec.into(),
+            has_audio: false,
             container: None,
             format_profile: None,
             format_level: None,
