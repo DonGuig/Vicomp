@@ -353,7 +353,11 @@ fn main() -> eframe::Result {
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title("Vicomp")
-            .with_inner_size([1400.0, 720.0]),
+            .with_inner_size([1400.0, 720.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-1024.png"))
+                    .expect("bundled icon PNG is valid"),
+            ),
         ..Default::default()
     };
     eframe::run_native("Vicomp", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
