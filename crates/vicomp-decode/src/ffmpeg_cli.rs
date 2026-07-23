@@ -112,8 +112,12 @@ fn probe(tools: &FfmpegTools, media: &Path) -> Result<VideoInfo, DecodeError> {
 fn parse_ffmpeg_info(stderr: &str) -> Option<VideoInfo> {
     let mut duration = 0.0f64;
     let mut video_line: Option<&str> = None;
+    let mut has_audio = false;
     for line in stderr.lines() {
         let t = line.trim();
+        if t.contains(": Audio:") {
+            has_audio = true;
+        }
         if let Some(rest) = t.strip_prefix("Duration:") {
             // "00:00:04.00, start: ..., bitrate: ..." (or "N/A" when unknown,
             // which `parse_hms` turns into 0.0 — callers already treat a 0.0
@@ -164,7 +168,9 @@ fn parse_ffmpeg_info(stderr: &str) -> Option<VideoInfo> {
     if width == 0 || height == 0 || fps <= 0.0 {
         return None;
     }
-    Some(VideoInfo::basic(width, height, fps, duration, codec))
+    let mut info = VideoInfo::basic(width, height, fps, duration, codec);
+    info.has_audio = has_audio;
+    Some(info)
 }
 
 /// Find the number immediately preceding a labeled token such as "fps" or
@@ -381,6 +387,19 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mp4':
         assert!((info.fps - 25.0).abs() < 1e-9);
         assert!((info.duration - 4.0).abs() < 1e-9);
         assert_eq!(info.codec, "h264");
+        assert!(!info.has_audio); // video-only input
+    }
+
+    #[test]
+    fn parse_ffmpeg_info_detects_audio_stream() {
+        let stderr = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mp4':
+  Duration: 00:00:04.00, start: 0.000000, bitrate: 1291 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p, 320x240, 25 fps, 25 tbr, 12800 tbn (default)
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706d), 48000 Hz, stereo, fltp, 128 kb/s (default)
+";
+        let info = parse_ffmpeg_info(stderr).expect("should parse");
+        assert!(info.has_audio);
     }
 
     #[test]

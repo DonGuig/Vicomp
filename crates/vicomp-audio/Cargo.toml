@@ -7,5 +7,8 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+# cpal drives the platform audio device. Decoding is done by the user's own
+# ffmpeg (path passed in by the app) — no bundled/linked media libs here, and
+# no vicomp-decode dependency, keeping this crate to just the output stage.
+cpal = "0.18.1"
 vicomp-core.workspace = true
-# cpal / symphonia added when audio output lands (Phase 1).

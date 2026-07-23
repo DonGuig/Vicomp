@@ -186,6 +186,10 @@ fn parse_mediainfo_json(json: &str) -> Option<VideoInfo> {
 
     let codec = video.format.clone().unwrap_or_default();
 
+    // Any real audio track routes to output. MediaInfo tags cover-art/still images
+    // as "Image" or "Video" (not "Audio"), so a plain type check is enough here.
+    let has_audio = tracks.iter().any(|t| t.type_ == "Audio");
+
     let container = general.and_then(|g| non_empty(g.format.clone()));
     let format_profile = non_empty(video.format_profile.clone());
     let format_level = non_empty(video.format_level.clone());
@@ -217,6 +221,7 @@ fn parse_mediainfo_json(json: &str) -> Option<VideoInfo> {
         fps,
         duration,
         codec,
+        has_audio,
         container,
         format_profile,
         format_level,
@@ -315,6 +320,7 @@ mod tests {
         assert!((info.fps - 25.0).abs() < 1e-9);
         assert!((info.duration - 4.0).abs() < 1e-9);
         assert_eq!(info.codec, "ProRes");
+        assert!(info.has_audio); // the fixture carries a PCM audio track
         assert_eq!(info.container.as_deref(), Some("MPEG-4"));
         assert_eq!(info.format_profile.as_deref(), Some("422 Profile"));
         assert_eq!(info.format_level.as_deref(), Some("5.1"));
@@ -345,6 +351,8 @@ mod tests {
         assert_eq!(info.timecode_start.as_deref(), Some("10:00:00:00"));
         // Colour fields are genuinely absent here — not empty strings.
         assert_eq!(info.color.primaries, None);
+        // This fixture has no Audio track.
+        assert!(!info.has_audio);
     }
 
     #[test]
