@@ -16,11 +16,13 @@ use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
 
 // Where the missing-ffmpeg dialog points users to grab a statically-linked build.
-// The two macOS pages each carry both Apple Silicon and Intel builds, so they're
-// shown as plain "server 1 / server 2" mirrors rather than per-architecture links.
+// The two macOS pages each carry both Apple Silicon and Intel builds, and the two
+// Windows pages each carry ready-to-run win64 builds, so both pairs are shown as
+// plain "option 1 / option 2" mirrors rather than per-architecture links.
 const FFMPEG_DOWNLOAD_URL_MACOS_1: &str = "https://osxexperts.net/";
 const FFMPEG_DOWNLOAD_URL_MACOS_2: &str = "https://ffmpeg.martin-riedl.de/";
-const FFMPEG_DOWNLOAD_URL_WINDOWS: &str = "https://TODO-windows-ffmpeg-static-download";
+const FFMPEG_DOWNLOAD_URL_WINDOWS_1: &str = "https://www.gyan.dev/ffmpeg/builds/";
+const FFMPEG_DOWNLOAD_URL_WINDOWS_2: &str = "https://github.com/BtbN/FFmpeg-Builds/releases";
 // Advanced-route references shown on macOS.
 const HOMEBREW_URL: &str = "https://brew.sh";
 const MACPORTS_URL: &str = "https://www.macports.org";
@@ -369,6 +371,10 @@ struct Source {
     info: VideoInfo,
     /// Display name for the hover overlay (the opened file's name).
     name: String,
+    /// The file this slot was opened from — kept so `reload_sources_with_new_ffmpeg`
+    /// can reopen it against a different ffmpeg binary without the user re-picking
+    /// the file.
+    path: PathBuf,
     current: Option<Arc<Frame>>,
     offset: Seconds,
     /// Value shown in the offset drag control. Applied to `offset` only when the
@@ -550,7 +556,7 @@ impl App {
                         info
                     })
                     .unwrap_or_else(|| dec.info().clone());
-                self.set_source(slot, Box::new(dec), info, name);
+                self.set_source(slot, Box::new(dec), info, name, path);
             }
             Err(e) => self.status = format!("Open {} failed: {e}", SLOT_NAMES[slot]),
         }
@@ -560,13 +566,14 @@ impl App {
     /// doesn't restart A. Starts playback, so opening a video immediately plays it.
     /// Replacing an already-loaded slot drops (and joins) the old `FrameWorker`
     /// first, so its ffmpeg subprocess is cleanly killed before the new one spawns.
-    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>, info: VideoInfo, name: String) {
+    fn set_source(&mut self, slot: usize, decoder: Box<dyn Decoder>, info: VideoInfo, name: String, path: PathBuf) {
         let ctx = self.egui_ctx.clone();
         let worker = FrameWorker::spawn(decoder, move || ctx.request_repaint());
         self.sources[slot] = Some(Source {
             worker,
             info,
             name,
+            path,
             current: None,
             offset: 0.0,
             offset_edit: 0.0,
@@ -593,9 +600,41 @@ impl App {
                 self.ffmpeg = Some(install);
                 self.ffmpeg_import_error = None;
                 self.ffmpeg_dialog_open = false;
+                // Sources already open captured whichever binary was active when
+                // *they* were opened (see `Source::path` / `FfmpegCliDecoder`'s own
+                // `tools`), so they'd otherwise keep decoding through the old ffmpeg
+                // until manually reloaded. Reopen them now so the switch is immediate.
+                self.reload_sources_with_new_ffmpeg();
             }
             Err(e) => self.ffmpeg_import_error = Some(e),
         }
+    }
+
+    /// Reopen every loaded slot against whatever ffmpeg is now active in
+    /// `self.ffmpeg`, so a mid-session install/replace takes effect immediately
+    /// instead of only for videos opened afterward. Each slot's own sync offset is
+    /// preserved across the reopen — otherwise switching ffmpeg mid-comparison
+    /// would silently reset alignment. Explicitly clears each slot before
+    /// reopening (rather than letting `load_path` overwrite it) so this reads the
+    /// same "drop it, then reload it" way as `delete_managed_ffmpeg`.
+    fn reload_sources_with_new_ffmpeg(&mut self) {
+        let reopen: Vec<(usize, PathBuf, Seconds)> = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, s)| s.as_ref().map(|s| (slot, s.path.clone(), s.offset)))
+            .collect();
+        for (slot, _, _) in &reopen {
+            self.sources[*slot] = None;
+        }
+        for (slot, path, offset) in reopen {
+            self.load_path(slot, path);
+            if let Some(src) = self.sources[slot].as_mut() {
+                src.offset = offset;
+                src.offset_edit = offset;
+            }
+        }
+        self.recompute_duration();
     }
 
     /// Re-run discovery to pick up an ffmpeg installed since launch (or since the
@@ -627,6 +666,14 @@ impl App {
         else {
             return;
         };
+        // Each loaded source keeps its own ffmpeg decode process alive for as long as
+        // it's open, holding a lock on this binary — most visibly on Windows, which
+        // (unlike macOS/Linux) refuses to unlink an .exe that any process still has
+        // running, so the delete below would otherwise fail with access-denied. Drop
+        // every slot first: `Source`'s `FrameWorker` kills and waits on its child in
+        // `Drop`, so by the time this returns, no process still references the file.
+        self.sources = [None, None];
+        self.recompute_duration();
         if let Err(e) = std::fs::remove_file(&path) {
             self.status = format!("Couldn't delete ffmpeg: {e}");
             return;
@@ -664,7 +711,10 @@ impl App {
                 );
                 ui.add_space(10.0);
                 if cfg!(target_os = "windows") {
-                    ui.hyperlink_to("Download ffmpeg for Windows", FFMPEG_DOWNLOAD_URL_WINDOWS);
+                    ui.hyperlink_to("Download ffmpeg binaries — gyan.dev", FFMPEG_DOWNLOAD_URL_WINDOWS_1);
+                    ui.hyperlink_to("Download ffmpeg binaries — BtbN builds", FFMPEG_DOWNLOAD_URL_WINDOWS_2);
+                    ui.add_space(4.0);
+                    ui.label("Either works — grab a “release”/“full” build and pick the .exe out of its bin\\ folder.");
                 } else {
                     ui.hyperlink_to("Download ffmpeg binaries — server 1", FFMPEG_DOWNLOAD_URL_MACOS_1);
                     ui.hyperlink_to("Download ffmpeg binaries — server 2", FFMPEG_DOWNLOAD_URL_MACOS_2);
@@ -797,7 +847,8 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(
                             "This will remove the ffmpeg binary managed by Vicomp. The software \
-                             will fall back to system-installed ffmpeg if there is one.",
+                             will fall back to system-installed ffmpeg if there is one. Any videos \
+                             currently loaded will be closed.",
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
