@@ -16,9 +16,18 @@ ffmpeg -f lavfi -i "testsrc2=size=1280x720:rate=25:duration=10" \
 Point the decode integration test at any clip:
 
 ```sh
-VICOMP_TEST_CLIP=assets/counter_25fps.mp4 \
+VICOMP_TEST_CLIP="$(pwd)/assets/counter_25fps.mp4" \
   cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture
 ```
+
+**`cargo test` runs test binaries with the crate directory as their working
+directory** (`crates/vicomp-decode`, not the workspace root), so a bare
+`assets/...` path for these env vars silently resolves to a nonexistent file —
+confirmed the hard way on the Windows VM, where it made MediaInfo report "no
+video track" instead of erroring on a missing file. That's why the examples
+above use `$(pwd)/assets/...`: run `cargo test` itself from the workspace root
+as shown, but give these specific env vars an absolute path (or
+`../../assets/...` if invoking from the crate dir).
 
 ## Format-specific verification clips
 
@@ -28,9 +37,9 @@ env-gated tests in `crates/vicomp-decode/tests/ffmpeg_decode.rs` that only run w
 a matching real clip is provided, same skip-if-unset pattern as `VICOMP_TEST_CLIP`:
 
 ```sh
-VICOMP_TEST_CLIP_420_10B=assets/clip_420_10bits.mp4 \
-VICOMP_TEST_CLIP_422_10B=assets/clip_422_10bits.mov \
-VICOMP_TEST_CLIP_444_12B=assets/clip_444_12bits.mkv \
+VICOMP_TEST_CLIP_420_10B="$(pwd)/assets/clip_420_10bits.mp4" \
+VICOMP_TEST_CLIP_422_10B="$(pwd)/assets/clip_422_10bits.mov" \
+VICOMP_TEST_CLIP_444_12B="$(pwd)/assets/clip_444_12bits.mkv" \
   cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture
 ```
 
