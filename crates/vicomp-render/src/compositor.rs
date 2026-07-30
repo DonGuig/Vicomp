@@ -845,7 +845,7 @@ mod tests {
     }
 
     /// Renders a real, format-verified clip through the *entire* pipeline — MediaInfo
-    /// probe → `PixelFormat::from_video_info` → `FfmpegCliDecoder` → GPU texture
+    /// probe → `PipeFormat::from_video_info` → `FfmpegCliDecoder` → GPU texture
     /// upload → shader — proving the 4:2:2/4:4:4 real-world path (never exercised by
     /// the synthetic tests above, which only cover 4:2:0 and flat single-plane-value
     /// frames) actually renders without error and produces a plausible,
@@ -870,10 +870,11 @@ mod tests {
         let clip = std::path::PathBuf::from(clip);
 
         let info = prober.probe(&clip).expect("mediainfo probe");
-        let format = PixelFormat::from_video_info(&info);
-        eprintln!("{env_var}: rendering as {format:?}");
+        let pipe = vicomp_decode::PipeFormat::from_video_info(&info);
+        let format = pipe.format;
+        eprintln!("{env_var}: rendering as {pipe:?}");
 
-        let mut dec = vicomp_decode::ffmpeg_cli::FfmpegCliDecoder::open(tools, &clip, format).expect("open+probe");
+        let mut dec = vicomp_decode::ffmpeg_cli::FfmpegCliDecoder::open(tools, &clip, pipe).expect("open+probe");
         let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0");
 
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);

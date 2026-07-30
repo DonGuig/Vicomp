@@ -1,11 +1,12 @@
 //! Decode via a **user-supplied** `ffmpeg` binary by piping raw frames (in a
-//! [`PixelFormat`] chosen by the caller — see [`FfmpegCliDecoder::open`]) from its
+//! [`PipeFormat`] chosen by the caller — see [`FfmpegCliDecoder::open`]) from its
 //! stdout. This backend links no FFmpeg code and ships no FFmpeg binary —
 //! it just executes whatever `ffmpeg` the user has installed, which is the core
 //! of Vicomp's licensing posture. Opening a stream first parses `ffmpeg -i`'s
 //! diagnostics (below) to learn the frame geometry needed to size the raw pipe;
 //! this is unrelated to [`crate::probe`], which uses MediaInfo for the metadata
-//! shown in the UI.
+//! shown in the UI *and* for the colour characteristics in `PipeFormat` (the
+//! geometry probe here reports none).
 //!
 //! Frame addressing: sequential reads advance one frame at a time; a jump forward
 //! within a short window is served by reading forward, while a backward jump or a
@@ -17,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 
 use vicomp_core::{frame_index_at, frame_start_pts, Seconds, VideoInfo};
 
-use crate::{ColorRange, ColorSpace, DecodeError, Frame, PixelFormat};
+use crate::{DecodeError, Frame, PipeFormat};
 
 /// Reading forward more than this many frames to reach a target triggers a reseek
 /// (respawn) instead, since decoding-and-discarding that many frames is slower.
@@ -199,10 +200,13 @@ pub struct FfmpegCliDecoder {
     tools: FfmpegTools,
     media: PathBuf,
     info: VideoInfo,
-    /// Raw pipe format requested from ffmpeg — chosen by the caller (typically from
-    /// MediaInfo via [`PixelFormat::from_video_info`]) before the decoder is opened.
-    format: PixelFormat,
-    /// Bytes per decoded frame at `format`.
+    /// How to request and interpret the raw pipe — chosen by the caller (typically
+    /// from MediaInfo via [`PipeFormat::from_video_info`]) before the decoder is
+    /// opened. `pipe.format` picks the `-pix_fmt`; `pipe.range`/`pipe.space` are
+    /// stamped onto every frame, since the raw pipe carries no colour tags itself
+    /// and the renderer reads them off the [`Frame`] to pick its YUV→RGB math.
+    pipe: PipeFormat,
+    /// Bytes per decoded frame at `pipe.format`.
     frame_bytes: usize,
     child: Option<Child>,
     reader: Option<BufReader<std::process::ChildStdout>>,
@@ -214,17 +218,21 @@ pub struct FfmpegCliDecoder {
 
 impl FfmpegCliDecoder {
     /// Probe and prepare a decoder. `ffmpeg` is not spawned until the first frame
-    /// is requested. `format` selects the raw `-pix_fmt` requested from ffmpeg —
-    /// pass [`PixelFormat::default`] to always get 8-bit yuv420p.
-    pub fn open(tools: FfmpegTools, media: impl Into<PathBuf>, format: PixelFormat) -> Result<Self, DecodeError> {
+    /// is requested. `pipe` describes the raw stream to request and how to interpret
+    /// it — pass [`PipeFormat::default`] for 8-bit limited-range BT.709 yuv420p.
+    ///
+    /// Note the internal [`probe`] here is only the lightweight ffmpeg-stderr read
+    /// used to size the pipe; it reports no colour metadata, which is exactly why
+    /// `pipe` has to come from the caller's prober rather than be derived in here.
+    pub fn open(tools: FfmpegTools, media: impl Into<PathBuf>, pipe: PipeFormat) -> Result<Self, DecodeError> {
         let media = media.into();
         let info = probe(&tools, &media)?;
-        let frame_bytes = format.frame_bytes(info.width, info.height);
+        let frame_bytes = pipe.format.frame_bytes(info.width, info.height);
         Ok(Self {
             tools,
             media,
             info,
-            format,
+            pipe,
             frame_bytes,
             child: None,
             reader: None,
@@ -246,7 +254,7 @@ impl FfmpegCliDecoder {
             .args([
                 "-an",
                 "-f", "rawvideo",
-                "-pix_fmt", self.format.ffmpeg_pix_fmt(),
+                "-pix_fmt", self.pipe.format.ffmpeg_pix_fmt(),
                 "-vsync", "passthrough",
                 "-",
             ])
@@ -288,9 +296,9 @@ impl FfmpegCliDecoder {
                     pts,
                     self.info.width,
                     self.info.height,
-                    self.format,
-                    ColorRange::default(),
-                    ColorSpace::default(),
+                    self.pipe.format,
+                    self.pipe.range,
+                    self.pipe.space,
                     &buf,
                 )
                 .ok_or_else(|| DecodeError::Decode("short frame from ffmpeg".into()))?;

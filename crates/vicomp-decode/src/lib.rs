@@ -17,7 +17,7 @@ mod threaded;
 pub mod ffmpeg_cli;
 pub mod probe;
 
-pub use frame::{ChromaSubsampling, ColorRange, ColorSpace, Frame, PixelFormat, PixelLayout};
+pub use frame::{ChromaSubsampling, ColorRange, ColorSpace, Frame, PipeFormat, PixelFormat, PixelLayout};
 pub use probe::{default_prober, MediaInfoProber, Prober};
 pub use threaded::FrameWorker;
 

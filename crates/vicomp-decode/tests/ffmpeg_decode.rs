@@ -12,7 +12,7 @@
 //! (`VICOMP_TEST_CLIP_420_10B`/`_422_10B`/`_444_12B`) and how they were made.
 
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
-use vicomp_decode::{ChromaSubsampling, Decoder, PixelFormat, PixelLayout};
+use vicomp_decode::{ChromaSubsampling, ColorRange, ColorSpace, Decoder, PipeFormat, PixelFormat, PixelLayout};
 
 #[test]
 fn decodes_real_clip_forward_and_backward() {
@@ -26,8 +26,10 @@ fn decodes_real_clip_forward_and_backward() {
     };
     eprintln!("using ffmpeg={}", tools.ffmpeg.display());
 
-    let format = PixelFormat::default(); // 8-bit yuv420p — no prober involved here.
-    let mut dec = FfmpegCliDecoder::open(tools, clip, format).expect("open+probe");
+    // 8-bit limited-range BT.709 yuv420p — no prober involved here.
+    let pipe = PipeFormat::default();
+    let format = pipe.format;
+    let mut dec = FfmpegCliDecoder::open(tools, clip, pipe).expect("open+probe");
     let info = dec.info().clone();
     eprintln!(
         "probed {}x{} @ {:.3} fps, {:.2}s, codec={}",
@@ -118,10 +120,11 @@ fn verify_format_clip(env_var: &str, expected: PixelFormat) {
         info.codec, info.bit_depth, info.chroma_subsampling, info.color_space
     );
 
-    let format = PixelFormat::from_video_info(&info);
+    let pipe = PipeFormat::from_video_info(&info);
+    let format = pipe.format;
     assert_eq!(format, expected, "{env_var}: MediaInfo-derived format didn't match expectation");
 
-    let mut dec = FfmpegCliDecoder::open(tools.clone(), &clip, format).expect("open+probe");
+    let mut dec = FfmpegCliDecoder::open(tools.clone(), &clip, pipe).expect("open+probe");
     let d = dec.info().clone();
 
     let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0 — short read from ffmpeg?");
@@ -131,6 +134,74 @@ fn verify_format_clip(env_var: &str, expected: PixelFormat) {
     assert_pipe_byte_aligned(&tools, &clip, format, d.width, d.height);
 
     eprintln!("OK: {env_var} decoded as {format:?} ({} bytes/frame)", frame.byte_size());
+}
+
+/// The colour range/matrix a source declares must reach the decoded frames, since the
+/// raw pipe carries no colour tags of its own and the renderer reads them off the
+/// `Frame` to pick its YUV→RGB math. Regression test: these were previously hardcoded
+/// to `default()` in `read_next`, so a full-range or BT.601 source rendered as if it
+/// were limited-range BT.709 (washed out / wrong hues).
+///
+/// Unlike the tests above this one needs no external asset — it synthesizes both clips
+/// with the ffmpeg it already located, using `ffv1` in Matroska so no third-party
+/// encoder (libx264 &c.) has to be present in the user's build.
+#[test]
+fn colour_range_and_matrix_reach_decoded_frames() {
+    let Some(tools) = FfmpegTools::locate() else {
+        eprintln!("ffmpeg not found — skipping colour-propagation test");
+        return;
+    };
+    let Some(prober) = vicomp_decode::default_prober() else {
+        eprintln!("mediainfo not found — skipping colour-propagation test");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join("vicomp-colour-propagation-test");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // (filename, extra ffmpeg colour flags, expected range, expected space)
+    let cases: [(&str, &[&str], ColorRange, ColorSpace); 3] = [
+        (
+            "full_709.mkv",
+            &["-color_range", "pc", "-colorspace", "bt709"],
+            ColorRange::Full,
+            ColorSpace::Bt709,
+        ),
+        (
+            "limited_601.mkv",
+            &["-color_range", "tv", "-colorspace", "smpte170m"],
+            ColorRange::Limited,
+            ColorSpace::Bt601,
+        ),
+        // Untagged: must fall back to limited/709 rather than inheriting anything.
+        ("untagged.mkv", &[], ColorRange::Limited, ColorSpace::Bt709),
+    ];
+
+    for (name, colour_flags, want_range, want_space) in cases {
+        let clip = dir.join(name);
+        let status = std::process::Command::new(&tools.ffmpeg)
+            .args(["-nostdin", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=1"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "ffv1"])
+            .args(colour_flags)
+            .arg(&clip)
+            .status()
+            .expect("spawn ffmpeg to synthesize the clip");
+        assert!(status.success(), "{name}: ffmpeg failed to write the test clip");
+
+        let info = prober.probe(&clip).expect("mediainfo probe");
+        eprintln!("{name}: probed range={:?} matrix={:?}", info.color.range, info.color.matrix);
+
+        let pipe = PipeFormat::from_video_info(&info);
+        let mut dec = FfmpegCliDecoder::open(tools.clone(), &clip, pipe).expect("open+probe");
+        let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0");
+
+        assert_eq!(frame.range, want_range, "{name}: frame range didn't follow the source");
+        assert_eq!(frame.space, want_space, "{name}: frame matrix didn't follow the source");
+        eprintln!("OK: {name} decoded as {:?} / {:?}", frame.range, frame.space);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

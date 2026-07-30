@@ -473,7 +473,7 @@ struct App {
     prober: Option<Box<dyn Prober>>,
     /// Whether the wgpu device actually granted `TEXTURE_FORMAT_16BIT_NORM` (`main`
     /// only requests it when the adapter supports it, so this can be `false` on
-    /// unusual hardware). Clamps `PixelFormat::from_video_info` to 8-bit when unset,
+    /// unusual hardware). Clamps `PipeFormat::from_video_info` to 8-bit when unset,
     /// since an `R16Unorm` texture can't be created without the feature.
     supports_16bit: bool,
     status: String,
@@ -587,17 +587,17 @@ impl App {
             return;
         };
         // Probe first (MediaInfo) so its bit-depth/chroma-subsampling can choose the
-        // raw pipe format before ffmpeg is even spawned. The byte layout that comes
-        // back over the pipe is fixed entirely by the `-pix_fmt` *we* request, so a
-        // wrong/missing probe only costs precision (falls back to 8-bit 4:2:0),
-        // never a decode mismatch.
+        // raw pipe format, and its colour range/matrix the YUV→RGB math, before ffmpeg
+        // is even spawned. The byte layout that comes back over the pipe is fixed
+        // entirely by the `-pix_fmt` *we* request, so a wrong/missing probe only costs
+        // precision (falls back to 8-bit 4:2:0 limited BT.709), never a decode mismatch.
         let probed = self.prober.as_ref().and_then(|p| p.probe(&path).ok());
-        let mut format =
-            probed.as_ref().map(vicomp_decode::PixelFormat::from_video_info).unwrap_or_default();
+        let mut pipe =
+            probed.as_ref().map(vicomp_decode::PipeFormat::from_video_info).unwrap_or_default();
         if !self.supports_16bit {
-            format.bits = 8;
+            pipe.format.bits = 8;
         }
-        match FfmpegCliDecoder::open(tools, &path, format) {
+        match FfmpegCliDecoder::open(tools, &path, pipe) {
             Ok(dec) => {
                 let name = path
                     .file_name()

@@ -152,6 +152,23 @@ pub enum ColorRange {
     Full,
 }
 
+impl ColorRange {
+    /// Map a prober's verbatim range string (MediaInfo's `colour_range`) onto the
+    /// enum. Missing or unrecognized → [`ColorRange::Limited`], which is what the
+    /// overwhelming majority of YUV delivery formats actually are; guessing `Full`
+    /// on an untagged limited-range source would crush blacks and clip whites.
+    ///
+    /// Note this describes the *source*, which is also what comes out of our pipe:
+    /// asking ffmpeg for the same `-pix_fmt` family the source already uses is not
+    /// a range conversion, so the tag carries through to the raw frames verbatim.
+    pub fn from_video_info(info: &VideoInfo) -> Self {
+        match info.color.range.as_deref() {
+            Some(s) if s.eq_ignore_ascii_case("Full") => Self::Full,
+            _ => Self::Limited,
+        }
+    }
+}
+
 /// Color primaries / matrix, selecting the YUV→RGB coefficients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorSpace {
@@ -160,6 +177,68 @@ pub enum ColorSpace {
     /// HD (BT.709) — the common default for modern content.
     #[default]
     Bt709,
+}
+
+impl ColorSpace {
+    /// Map a prober's verbatim matrix string (MediaInfo's `matrix_coefficients`)
+    /// onto the enum. Matched on the leading standard name because MediaInfo
+    /// qualifies several of them ("BT.601 PAL", "BT.2020 non-constant").
+    ///
+    /// BT.2020 sources land on [`ColorSpace::Bt709`]: of the two matrices we
+    /// implement it is by far the closer (2020's luma weights sit near 709's, while
+    /// 601's are visibly off), so this is the least-wrong fallback until the shader
+    /// gains a real 2020 branch. Missing or unrecognized → the BT.709 default.
+    pub fn from_video_info(info: &VideoInfo) -> Self {
+        let Some(matrix) = info.color.matrix.as_deref() else {
+            return Self::default();
+        };
+        // The SD-era matrices all share BT.601's luma coefficients.
+        const BT601_ALIASES: [&str; 5] = ["BT.601", "BT.470", "SMPTE 170", "SMPTE 240", "FCC"];
+        let is_601 = BT601_ALIASES
+            .iter()
+            .any(|a| matrix.get(..a.len()).is_some_and(|head| head.eq_ignore_ascii_case(a)));
+        if is_601 {
+            Self::Bt601
+        } else {
+            Self::Bt709
+        }
+    }
+}
+
+/// How to interpret the samples coming over the raw decode pipe: the plane layout and
+/// depth we ask ffmpeg for, plus the sample range and YUV matrix those samples carry.
+///
+/// These three travel together deliberately. The raw pipe is untagged — it's bare
+/// planes with no colour metadata — so everything needed to turn it back into RGB has
+/// to be decided *before* the decoder opens and then follow the frames downstream.
+/// Keeping them in one value derived by a single [`PipeFormat::from_video_info`] call
+/// is what stops them drifting apart: `format` was once passed in from the prober
+/// while `range`/`space` were quietly left at their defaults, so every full-range or
+/// BT.601 source rendered with the wrong YUV→RGB math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PipeFormat {
+    pub format: PixelFormat,
+    pub range: ColorRange,
+    pub space: ColorSpace,
+}
+
+impl PipeFormat {
+    /// Derive the whole pipe description from prober metadata (typically MediaInfo).
+    /// Each field falls back independently — see [`PixelFormat::from_video_info`],
+    /// [`ColorRange::from_video_info`] and [`ColorSpace::from_video_info`] — so a
+    /// partial probe still yields a usable (if less precise) pipe.
+    pub fn from_video_info(info: &VideoInfo) -> Self {
+        let format = PixelFormat::from_video_info(info);
+        let range = match format.layout {
+            // ffmpeg's `gbrp*` output is full-range RGB whatever the container said,
+            // so the source's range tag doesn't describe these samples. The shader
+            // skips the range/matrix math for RGB, but the frame should still
+            // describe itself truthfully.
+            PixelLayout::Gbr => ColorRange::Full,
+            PixelLayout::Yuv(_) => ColorRange::from_video_info(info),
+        };
+        Self { format, range, space: ColorSpace::from_video_info(info) }
+    }
 }
 
 /// One decoded frame in CPU memory, ready to upload to GPU textures.
@@ -347,5 +426,111 @@ mod tests {
         // Case-insensitive, since MediaInfo's `Format` casing isn't a documented contract.
         let fmt = PixelFormat::from_video_info(&mk("prores", None, Some("YUV"), Some("4:4:4")));
         assert_eq!(fmt.bits, 10);
+    }
+
+    /// `VideoInfo` carrying only the colour fields the mappings below read.
+    fn info_with_color(range: Option<&str>, matrix: Option<&str>) -> VideoInfo {
+        let mut info = VideoInfo::basic(64, 48, 25.0, 1.0, "h264");
+        info.color.range = range.map(String::from);
+        info.color.matrix = matrix.map(String::from);
+        info
+    }
+
+    #[test]
+    fn color_range_from_video_info_defaults_to_limited() {
+        // Untagged (very common — the ALEXA 35 ProRes MXF that prompted this has no
+        // `colour_range` at all) must stay Limited, not silently become Full.
+        assert_eq!(ColorRange::from_video_info(&info_with_color(None, None)), ColorRange::Limited);
+        assert_eq!(ColorRange::from_video_info(&info_with_color(Some("Limited"), None)), ColorRange::Limited);
+        assert_eq!(ColorRange::from_video_info(&info_with_color(Some("Full"), None)), ColorRange::Full);
+        // MediaInfo's casing isn't a documented contract.
+        assert_eq!(ColorRange::from_video_info(&info_with_color(Some("full"), None)), ColorRange::Full);
+        // Anything unrecognized keeps the safe default rather than guessing Full.
+        assert_eq!(ColorRange::from_video_info(&info_with_color(Some("Whatever"), None)), ColorRange::Limited);
+    }
+
+    #[test]
+    fn color_space_from_video_info_maps_matrix_families() {
+        let space = |matrix| ColorSpace::from_video_info(&info_with_color(None, matrix));
+
+        // Untagged → the BT.709 default.
+        assert_eq!(space(None), ColorSpace::Bt709);
+        assert_eq!(space(Some("BT.709")), ColorSpace::Bt709);
+
+        // MediaInfo qualifies the SD matrices, so matching must be on the leading
+        // standard name rather than the whole string.
+        assert_eq!(space(Some("BT.601")), ColorSpace::Bt601);
+        assert_eq!(space(Some("BT.601 PAL")), ColorSpace::Bt601);
+        assert_eq!(space(Some("BT.601 NTSC")), ColorSpace::Bt601);
+        assert_eq!(space(Some("BT.470 System B/G")), ColorSpace::Bt601);
+        assert_eq!(space(Some("SMPTE 170M")), ColorSpace::Bt601);
+        assert_eq!(space(Some("SMPTE 240M")), ColorSpace::Bt601);
+        assert_eq!(space(Some("FCC")), ColorSpace::Bt601);
+        assert_eq!(space(Some("bt.601 pal")), ColorSpace::Bt601);
+
+        // BT.2020 has no matrix of its own yet; 709 is the nearer of the two we have.
+        assert_eq!(space(Some("BT.2020 non-constant")), ColorSpace::Bt709);
+        assert_eq!(space(Some("BT.2020 constant")), ColorSpace::Bt709);
+
+        // A prefix shorter than an alias must not panic on the slice.
+        assert_eq!(space(Some("BT")), ColorSpace::Bt709);
+        assert_eq!(space(Some("")), ColorSpace::Bt709);
+    }
+
+    #[test]
+    fn pipe_format_composes_all_three_fields() {
+        // The safe fallback used when there's no prober at all.
+        assert_eq!(
+            PipeFormat::default(),
+            PipeFormat {
+                format: PixelFormat::default(),
+                range: ColorRange::Limited,
+                space: ColorSpace::Bt709,
+            }
+        );
+
+        // A full-range BT.601 8-bit 4:2:0 source carries all three through together.
+        let mut info = VideoInfo::basic(64, 48, 25.0, 1.0, "h264");
+        info.bit_depth = Some(8);
+        info.color_space = Some("YUV".into());
+        info.chroma_subsampling = Some("4:2:0".into());
+        info.color.range = Some("Full".into());
+        info.color.matrix = Some("BT.601 PAL".into());
+        assert_eq!(
+            PipeFormat::from_video_info(&info),
+            PipeFormat {
+                format: PixelFormat::default(),
+                range: ColorRange::Full,
+                space: ColorSpace::Bt601,
+            }
+        );
+
+        // RGB sources come off ffmpeg's `gbrp*` output full-range regardless of what
+        // the container claimed, so the container's range tag must not win here.
+        let mut rgb = VideoInfo::basic(64, 48, 25.0, 1.0, "ProRes");
+        rgb.bit_depth = Some(12);
+        rgb.color_space = Some("RGB".into());
+        rgb.color.range = Some("Limited".into());
+        let pipe = PipeFormat::from_video_info(&rgb);
+        assert_eq!(pipe.format.layout, PixelLayout::Gbr);
+        assert_eq!(pipe.range, ColorRange::Full);
+
+        // The ALEXA 35 ProRes 4444 XQ MXF that prompted this: 12-bit 4:4:4 YUV,
+        // matrix BT.709, no `colour_range` at all. Must resolve to limited/709 —
+        // i.e. this file's rendering is unchanged by the propagation fix, and its
+        // washed-out look is the LogC4 transfer curve, not the matrix.
+        let mut mxf = VideoInfo::basic(4608, 3164, 24.0, 13.125, "ProRes");
+        mxf.bit_depth = Some(12);
+        mxf.color_space = Some("YUV".into());
+        mxf.chroma_subsampling = Some("4:4:4".into());
+        mxf.color.matrix = Some("BT.709".into());
+        assert_eq!(
+            PipeFormat::from_video_info(&mxf),
+            PipeFormat {
+                format: PixelFormat { layout: PixelLayout::Yuv(ChromaSubsampling::C444), bits: 12 },
+                range: ColorRange::Limited,
+                space: ColorSpace::Bt709,
+            }
+        );
     }
 }
