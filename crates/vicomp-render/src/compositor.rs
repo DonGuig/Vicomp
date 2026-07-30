@@ -1,9 +1,5 @@
 //! wgpu compositor: uploads decoded YUV frames as textures, converts them to RGB
 //! in a shader, and paints them into egui via a paint callback.
-//!
-//! Phase 0 renders a single source per callback. The design keeps a vec of source
-//! "slots" so multi-source split/side-by-side compositing slots in later without a
-//! rewrite.
 
 use std::sync::Arc;
 

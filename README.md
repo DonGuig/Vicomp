@@ -1,39 +1,45 @@
 # Vicomp
 
-Cross-platform desktop app for visually comparing 2–4 videos side by side, with
-synchronized playback, a draggable split line, and zoom — built in Rust with
-egui + wgpu and a user-supplied FFmpeg for broad codec support.
+Native side-by-side video **comparison** tool: open up to two videos, play them
+synchronized on a master clock with per-source time offsets, and compare
+frame-accurately — built in Rust with egui + wgpu.
 
-> Proprietary / commercial. See the implementation plan for the licensing posture
-> (no bundled FFmpeg; OS decoders + user-supplied FFmpeg).
+> Proprietary / commercial. No bundled FFmpeg (licensing) — Vicomp resolves the
+> user's own `ffmpeg` at startup. MediaInfo is bundled for metadata.
 
 ## Workspace layout
 
 | Crate | Role |
 |-------|------|
 | `crates/vicomp-core` | Master clock, timeline, session/source model (pure logic, no deps) |
-| `crates/vicomp-decode` | `Decoder` trait; ffmpeg-CLI backend + synthetic test source |
+| `crates/vicomp-decode` | `Decoder` trait (ffmpeg-CLI backend + synthetic test source) and `Prober` trait (MediaInfo-CLI backend) |
 | `crates/vicomp-render` | wgpu compositor: YUV→RGB shader, per-source textures, egui paint callback |
-| `crates/vicomp-audio` | (Phase 1) one-stream audio output via cpal, slaved to the clock |
+| `crates/vicomp-audio` | Audio output via cpal, slaved to the master clock |
 | `app/vicomp` | eframe/egui application wiring it all together |
 
 ## Develop
 
 ```sh
-cargo run -p vicomp          # launch the app (requires the wgpu backend)
-cargo test --workspace       # run all unit + integration tests
+cargo build                  # build everything
+cargo test                   # run all unit + integration tests
+cargo clippy                 # lint (keep it warning-clean for new code)
+cargo run                    # launch the app (default-run = vicomp)
 cargo deny check licenses    # commercial license gate (needs: cargo install cargo-deny)
 ```
 
-The app needs an `ffmpeg` binary on `PATH` to open real media (the user supplies
-it). `ffprobe` is used if present, otherwise probing falls back to `ffmpeg -i`.
-Without ffmpeg, use the **Test pattern** button to exercise the pipeline.
+The app needs an `ffmpeg` binary to open real media — the user supplies it;
+Vicomp resolves a managed copy, then `PATH`, then well-known install dirs, and
+shows an install dialog if none is found. Without ffmpeg, use the
+**Test pattern** button to exercise the pipeline. Metadata (dimensions, fps,
+codec, colour, timecode) is read by a bundled `mediainfo` binary — there's no
+ffmpeg fallback for probing.
 
 ## Status
 
-**Phase 0 (vertical slice) complete:** decode one source via ffmpeg → CPU frame →
-GPU YUV textures → RGB shader → composited in egui, driven by the master clock.
-Validated by a headless offscreen render test and a real-clip decode test.
+Playback, per-source offsets, side-by-side / draggable-split view modes,
+frame-accurate stepping, source-adaptive pixel formats (8/10/12-bit ×
+4:2:0/4:2:2/4:4:4, or native RGB), and audio (single-source solo, stereo,
+per-source volume) are all in place. Target platforms are macOS and Windows;
+Linux is postponed.
 
-Next: Phase 1 — two sources, per-source offset, side-by-side + draggable split,
-frame stepping, one-stream audio. See the plan for full phasing.
+See `CLAUDE.md` for full architecture notes and settled decisions.

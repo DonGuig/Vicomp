@@ -18,14 +18,14 @@ Cargo workspace (`edition = 2021`, no pinned toolchain). Crates, in dependency o
     from the prober's metadata — see `PixelFormat::from_video_info`. Each source
     decodes on its own background thread (`FrameWorker`), never blocking the UI.
     `SyntheticDecoder` is a dependency-free test pattern.
-  - `Prober` (`probe.rs`) — reads metadata without decoding. `MediaInfoProber` shells
-    out to `mediainfo --Output=JSON` (primary); `FfmpegProber` is the fallback.
-    `default_prober()` resolves MediaInfo-first, ffmpeg-second.
+  - `Prober` (`probe.rs`) — reads metadata without decoding. `MediaInfoProber` is the
+    sole backend, shelling out to `mediainfo --Output=JSON`; there is no ffmpeg
+    fallback tier.
 - **`crates/vicomp-render`** — GPU compositor (wgpu): uploads YUV (or native RGB)
   planes at the source's own bit depth (`R8Unorm`/`R16Unorm`), converts to RGB in a
   fragment shader, composites per view mode via an egui paint callback.
 - **`crates/vicomp-audio`** — Audio output (cpal), slaved to the master clock.
-  **Currently a stub.**
+  Single-source solo, stereo, and per-source volume.
 - **`app/vicomp`** — The `eframe` desktop app tying it together (`default-run = "vicomp"`).
 
 ## Commands
@@ -43,9 +43,11 @@ The decode integration test needs real inputs and **skips (passes) when unset**:
 VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture
 ```
 
-External tools: `ffmpeg` (decode) and `mediainfo` (metadata) are expected on `PATH`
-in dev — neither is bundled here. Metadata probing degrades gracefully when `mediainfo`
-is absent (falls back to ffmpeg).
+External tools: `ffmpeg` (decode) is **user-supplied**, resolved at startup (managed
+copy → `PATH` → well-known dirs), never bundled. `mediainfo` (metadata) **is bundled**
+with the app (next to the executable in a release; `app/vicomp/vendor/mediainfo/` in
+dev builds), falling back to `PATH` only if the bundled copy is missing — there is no
+ffmpeg fallback for metadata.
 
 ## Working style
 
