@@ -139,14 +139,14 @@ fn parse_ffmpeg_info(stderr: &str) -> Option<VideoInfo> {
     // Codec: token right after "Video:".
     let after = vline.split(": Video:").nth(1)?.trim_start();
     let codec = after
-        .split(|c: char| c == ' ' || c == ',' || c == '(')
+        .split([' ', ',', '('])
         .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_string();
 
     // Resolution: first "WxH" token (SAR/DAR use ':' so they won't match).
     let (mut width, mut height) = (0u32, 0u32);
-    for tok in vline.split(|c: char| c == ' ' || c == ',') {
+    for tok in vline.split([' ', ',']) {
         if let Some((w, h)) = tok.split_once('x') {
             if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>()) {
                 if w >= 16 && h >= 16 {

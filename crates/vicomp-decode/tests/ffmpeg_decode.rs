@@ -198,6 +198,11 @@ fn colour_range_and_matrix_reach_decoded_frames() {
 
         assert_eq!(frame.range, want_range, "{name}: frame range didn't follow the source");
         assert_eq!(frame.space, want_space, "{name}: frame matrix didn't follow the source");
+
+        // The decoder's own ffmpeg-stderr probe parses the codec name by splitting
+        // the "Video:" line on ' ', ',' and '('. Geometry failures make `open` error
+        // outright, but a mangled codec name fails silently, so assert it directly.
+        assert_eq!(dec.info().codec, "ffv1", "{name}: codec name mis-parsed from ffmpeg stderr");
         eprintln!("OK: {name} decoded as {:?} / {:?}", frame.range, frame.space);
     }
 
