@@ -1133,8 +1133,17 @@ impl eframe::App for App {
                 if i.key_pressed(egui::Key::Enter) {
                     self.clock.seek(0.0);
                 }
+                // Z toggles the loupe, matching the toolbar button rather than only
+                // switching it on — otherwise the key that summons it could not also
+                // put it away, and you would have to reach for the mouse.
+                if i.key_pressed(egui::Key::Z) {
+                    self.loupe.enabled ^= true;
+                    self.loupe_menu_open = false;
+                }
                 // Escape dismisses the loupe. It is a transient inspection overlay,
-                // so the same key that closes a dialog should put it away.
+                // so the same key that closes a dialog should put it away. Kept
+                // alongside Z because Escape is unambiguously "off" — useful when you
+                // have lost track of whether the loupe is up.
                 if i.key_pressed(egui::Key::Escape) {
                     self.loupe.enabled = false;
                     self.loupe_menu_open = false;
@@ -1190,13 +1199,23 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 // View-mode button: left column, spanning the full height of the
                 // two rows to its right (both the transport row and the seek row).
-                let btn_resp = ui.add_sized(
-                    [view_btn_width, total_h],
-                    egui::Button::new("")
-                        .fill(egui::Color32::from_black_alpha(130))
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(4.0),
-                );
+                let mode_label = VIEW_MODES
+                    .iter()
+                    .find(|(mode, _)| *mode == self.view_mode)
+                    .map(|(_, label)| *label)
+                    .unwrap_or_default();
+                let btn_resp = ui
+                    .add_sized(
+                        [view_btn_width, total_h],
+                        egui::Button::new("")
+                            .fill(egui::Color32::from_black_alpha(130))
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(4.0),
+                    )
+                    // Reports the mode currently in effect, not just what the button
+                    // does — the hand-painted icon is the only other clue, and the
+                    // two modes' glyphs are easy to confuse at toolbar size.
+                    .on_hover_text(format!("View mode: {mode_label}"));
                 paint_view_mode_icon(ui.painter(), btn_resp.rect, self.view_mode);
                 if btn_resp.hovered() {
                     ui.painter().rect_stroke(
@@ -1293,8 +1312,11 @@ impl eframe::App for App {
                     loupe_whole.min + egui::vec2(view_btn_width, 0.0),
                     egui::vec2(LOUPE_ARROW_W, total_h),
                 );
-                let loupe_toggle =
-                    ui.interact(icon_rect, ui.id().with("loupe_toggle"), egui::Sense::click());
+                let loupe_toggle = ui
+                    .interact(icon_rect, ui.id().with("loupe_toggle"), egui::Sense::click())
+                    // Names the shortcut, which is otherwise undiscoverable — the
+                    // toolbar is the only place the loupe advertises itself.
+                    .on_hover_text("Loupe (Z)");
                 let loupe_arrow =
                     ui.interact(arrow_rect, ui.id().with("loupe_arrow"), egui::Sense::click());
 
@@ -1541,13 +1563,23 @@ impl eframe::App for App {
                     egui::vec2(ui.available_width(), total_h),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        let ffmpeg_btn = ui.add_sized(
-                            [view_btn_width, total_h],
-                            egui::Button::new("")
-                                .fill(egui::Color32::from_black_alpha(130))
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(4.0),
-                        );
+                        // The film-frame glyph gives no hint that this is where a
+                        // missing ffmpeg gets resolved, so the tooltip says whether
+                        // one is actually resolved — that is the question the button
+                        // exists to answer.
+                        let ffmpeg_tip = match self.ffmpeg.as_ref() {
+                            Some(_) => "FFmpeg manager",
+                            None => "FFmpeg manager — no ffmpeg found",
+                        };
+                        let ffmpeg_btn = ui
+                            .add_sized(
+                                [view_btn_width, total_h],
+                                egui::Button::new("")
+                                    .fill(egui::Color32::from_black_alpha(130))
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(4.0),
+                            )
+                            .on_hover_text(ffmpeg_tip);
                         paint_ffmpeg_icon(ui.painter(), ffmpeg_btn.rect);
                         if ffmpeg_btn.hovered() {
                             ui.painter().rect_stroke(
