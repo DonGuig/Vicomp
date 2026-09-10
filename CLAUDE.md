@@ -14,16 +14,33 @@ Cargo workspace (`edition = 2021`, no pinned toolchain). Crates, in dependency o
 - **`crates/vicomp-decode`** — Frame decoding and metadata probing, behind two traits:
   - `Decoder` — produces CPU-side `Frame`s. Backend: `FfmpegCliDecoder` pipes raw
     frames from a **user-supplied** `ffmpeg` (no bundled FFmpeg, for licensing), in a
-    `PixelFormat` chosen per source (8/10/12-bit × 4:2:0/4:2:2/4:4:4, or native RGB)
-    from the prober's metadata — see `PixelFormat::from_video_info`. Each source
-    decodes on its own background thread (`FrameWorker`), never blocking the UI.
+    `PipeFormat` chosen per source from the prober's metadata — the pixel format
+    (8/10/12-bit × 4:2:0/4:2:2/4:4:4, or native RGB) *plus* the colour range and
+    matrix, bundled so they can't drift apart. Each source decodes on its own
+    background thread (`FrameWorker`), never blocking the UI.
     `SyntheticDecoder` is a dependency-free test pattern.
   - `Prober` (`probe.rs`) — reads metadata without decoding. `MediaInfoProber` is the
-    sole backend, shelling out to `mediainfo --Output=JSON`; there is no ffmpeg
-    fallback tier.
+    sole backend, shelling out to `mediainfo --Output=JSON`; there is no second
+    `Prober` implementation.
+
+  **Two probes exist — don't conflate them.** Besides the `Prober` above,
+  `FfmpegCliDecoder::open` *always* runs its own private `ffmpeg -i` stderr scrape
+  (`parse_ffmpeg_info`) for width/height/fps/duration/codec. It has to: it needs the
+  exact bytes-per-frame before it can read the pipe, and it can't assume a prober
+  exists. That probe reports **no colour metadata at all** (`ColorInfo` comes back
+  all-`None`), which is exactly why colour range/matrix must be passed *in* via
+  `PipeFormat` rather than derived inside the decoder. ffmpeg's stderr does print
+  colour tags; Vicomp deliberately ignores them.
+
+  So "MediaInfo is the sole metadata backend" is a statement about *probers*. The app
+  still merges the two (`load_path`): MediaInfo wins, the decoder's geometry patches
+  any decode-critical field MediaInfo left unknown (VFR with no fps, say), and with no
+  prober at all the displayed metadata is the decoder's — geometry and codec only,
+  every colour and format field blank.
 - **`crates/vicomp-render`** — GPU compositor (wgpu): uploads YUV (or native RGB)
   planes at the source's own bit depth (`R8Unorm`/`R16Unorm`), converts to RGB in a
-  fragment shader, composites per view mode via an egui paint callback.
+  fragment shader, composites per view mode via an egui paint callback. The same
+  shader also applies the cursor loupe (a magnified disc, nearest-neighbour inside).
 - **`crates/vicomp-audio`** — Audio output (cpal), slaved to the master clock.
   Single-source solo, stereo, and per-source volume.
 - **`app/vicomp`** — The `eframe` desktop app tying it together (`default-run = "vicomp"`).
@@ -46,8 +63,10 @@ VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_dec
 External tools: `ffmpeg` (decode) is **user-supplied**, resolved at startup (managed
 copy → `PATH` → well-known dirs), never bundled. `mediainfo` (metadata) **is bundled**
 with the app (next to the executable in a release; `app/vicomp/vendor/mediainfo/` in
-dev builds), falling back to `PATH` only if the bundled copy is missing — there is no
-ffmpeg fallback for metadata.
+dev builds), falling back to `PATH` only if the bundled copy is missing. There is no
+ffmpeg-based *`Prober`*, though the decoder's own geometry probe does backfill
+decode-critical fields when MediaInfo can't supply them — see the two-probes note
+above.
 
 ## Working style
 
@@ -68,9 +87,17 @@ ffmpeg fallback for metadata.
 - Rendering pipeline (source-adaptive pixel format over the pipe → shader YUV→RGB
   → custom wgpu compositor) and the MediaInfo-CLI metadata backend are **settled**
   — don't reopen without cause. The pipe format is deliberately *not* fixed to one
-  format — `PixelFormat::from_video_info` picks it per source (8/10/12-bit ×
+  format — `PipeFormat::from_video_info` picks it per source (8/10/12-bit ×
   4:2:0/4:2:2/4:4:4, or RGB) so grading-precision sources aren't collapsed to 8-bit
-  4:2:0; don't "simplify" that back to a single hardcoded format.
+  4:2:0; don't "simplify" that back to a single hardcoded format. The same value
+  carries the source's colour range and matrix, which the shader needs and the raw
+  pipe doesn't tag — keep the three together rather than passing them separately.
+- Colour: the shader's range/matrix constants are derived per bit depth
+  (`range_constants`), clipping overshoots is **deliberate** (Vicomp shows what a
+  media player shows), and there is no log→display transform. HDR/wide-gamut is
+  deferred, not rejected. The `Uniforms` struct here and in `shader.wgsl` must match
+  field-for-field in order — a mismatch compiles and silently mis-renders; see
+  `uniform_layout_matches_the_shader_struct`.
 - Timeline stretches with per-source offsets, which is **incompatible with honoring a
   file's own timecode**; `VideoInfo.timecode_start` is captured but not shown in the GUI.
 - Target platforms: **macOS + Windows** (Linux postponed).
