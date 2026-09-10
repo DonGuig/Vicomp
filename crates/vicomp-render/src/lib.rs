@@ -6,4 +6,4 @@
 
 mod compositor;
 
-pub use compositor::{fit_quad_scale, CompositorResources, VideoCallback};
+pub use compositor::{fit_quad_scale, CompositorResources, LoupeView, VideoCallback};

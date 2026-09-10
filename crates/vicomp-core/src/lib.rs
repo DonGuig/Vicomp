@@ -138,6 +138,97 @@ pub enum ViewMode {
     Split,
 }
 
+/// Cursor-following circular magnifier over the video view.
+///
+/// The loupe is an *inspection* tool layered on top of the normal fit view: the
+/// picture keeps its letterbox geometry, and only the disc under the cursor shows
+/// magnified content. One loupe is shared by every pane at the same normalized
+/// position, so side-by-side panes magnify the *same* detail of each source — which
+/// is the whole point in a comparison tool. In Split mode the single disc sits on the
+/// shared canvas, so the divider bisects it and each half shows its own source.
+///
+/// This type is only the settings and the zoom ladder; where the disc sits is a
+/// per-frame function of the cursor, not state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loupe {
+    pub enabled: bool,
+    /// Magnification inside the disc, clamped to [`Loupe::MIN_ZOOM`]..=[`Loupe::MAX_ZOOM`].
+    pub zoom: f32,
+    /// Base disc radius as a fraction of the pane's height, so it stays a consistent
+    /// on-screen size regardless of the source's resolution or aspect. The view mode
+    /// scales it — see [`Loupe::radius_frac_for`].
+    pub radius_frac: f32,
+}
+
+impl Default for Loupe {
+    fn default() -> Self {
+        Self { enabled: false, zoom: 4.0, radius_frac: Self::DEFAULT_RADIUS_FRAC }
+    }
+}
+
+impl Loupe {
+    pub const MIN_ZOOM: f32 = 2.0;
+    pub const MAX_ZOOM: f32 = 32.0;
+    /// Levels offered by the toolbar menu. The wheel still moves continuously
+    /// between them — these are shortcuts, not the only reachable values.
+    pub const PRESETS: [f32; 5] = [2.0, 4.0, 8.0, 16.0, 32.0];
+    const DEFAULT_RADIUS_FRAC: f32 = 0.15;
+    /// Per-mode size multipliers. Split needs a markedly larger disc because the
+    /// divider cuts it in half: each source only gets one semicircle, so matching
+    /// side-by-side's *usable area per source* takes a much wider circle.
+    const SIDE_BY_SIDE_SCALE: f32 = 1.2;
+    const SPLIT_SCALE: f32 = 2.0;
+
+    /// Multiply the zoom (wheel/pinch), clamped to the supported range.
+    pub fn zoom_by(&mut self, factor: f32) {
+        if factor.is_finite() && factor > 0.0 {
+            self.zoom = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        }
+    }
+
+    /// Jump to an exact level (menu selection), clamped the same way.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        if zoom.is_finite() {
+            self.zoom = zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        }
+    }
+
+    /// The preset to tick in the menu: the nearest one in *ratio* terms, since the
+    /// ladder is geometric — 6× sits nearer 8× than 4× by ratio (1.33 vs 1.5) even
+    /// though it is closer to 4× on a linear scale.
+    pub fn nearest_preset(&self) -> f32 {
+        Self::PRESETS
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let d = |p: f32| (self.zoom / p).max(p / self.zoom);
+                d(*a).partial_cmp(&d(*b)).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(Self::MIN_ZOOM)
+    }
+
+    /// Effective radius fraction for a view mode. Also the on-screen radius in
+    /// pane-height units, so the rim drawn over the video and the disc drawn by the
+    /// shader are sized from one place and cannot disagree.
+    pub fn radius_frac_for(&self, mode: ViewMode) -> f32 {
+        self.radius_frac
+            * match mode {
+                ViewMode::SideBySide => Self::SIDE_BY_SIDE_SCALE,
+                ViewMode::Split => Self::SPLIT_SCALE,
+            }
+    }
+
+    /// Disc radius in **picture-uv Y units** for a pane: the radius is defined
+    /// against the pane's height, but the shader works in the picture's own uv
+    /// space, and the letterboxed picture is usually shorter than the pane.
+    pub fn radius_uv(&self, mode: ViewMode, pane_height: f32, picture_height: f32) -> f32 {
+        if picture_height <= 0.0 {
+            return 0.0;
+        }
+        self.radius_frac_for(mode) * pane_height / picture_height
+    }
+}
+
 /// The whole comparison session: the sources, how they're laid out, and the clock.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -208,6 +299,80 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loupe_zoom_clamps_and_steps() {
+        let mut l = Loupe::default();
+        assert!(!l.enabled, "loupe starts off");
+        assert_eq!(l.zoom, 4.0);
+
+        l.zoom_by(2.0);
+        assert_eq!(l.zoom, 8.0);
+        // Clamped at both ends rather than running away.
+        l.zoom_by(1000.0);
+        assert_eq!(l.zoom, Loupe::MAX_ZOOM);
+        l.zoom_by(0.0001);
+        assert_eq!(l.zoom, Loupe::MIN_ZOOM);
+
+        // Nonsense factors are ignored rather than poisoning the state with NaN.
+        let before = l.zoom;
+        l.zoom_by(f32::NAN);
+        l.zoom_by(0.0);
+        l.zoom_by(-2.0);
+        assert_eq!(l.zoom, before);
+
+        l.set_zoom(100.0);
+        assert_eq!(l.zoom, Loupe::MAX_ZOOM);
+        l.set_zoom(3.0);
+        assert_eq!(l.zoom, 3.0);
+    }
+
+    #[test]
+    fn loupe_nearest_preset_is_geometric() {
+        let mut l = Loupe::default();
+        for p in Loupe::PRESETS {
+            l.set_zoom(p);
+            assert_eq!(l.nearest_preset(), p, "a preset is its own nearest");
+        }
+        // The ladder is geometric, so 6x belongs to 8x (ratio 1.33) not 4x (1.5),
+        // even though 6 is linearly closer to 4.
+        l.set_zoom(6.0);
+        assert_eq!(l.nearest_preset(), 8.0);
+        l.set_zoom(5.0);
+        assert_eq!(l.nearest_preset(), 4.0);
+    }
+
+    #[test]
+    fn loupe_radius_uv_scales_against_the_picture_not_the_pane() {
+        let l = Loupe::default();
+        let sbs = ViewMode::SideBySide;
+        // A letterboxed picture is shorter than its pane, so the same on-screen disc
+        // covers a *larger* fraction of the picture's uv height.
+        let full = l.radius_uv(sbs, 1000.0, 1000.0);
+        let letterboxed = l.radius_uv(sbs, 1000.0, 500.0);
+        assert!((full - l.radius_frac_for(sbs)).abs() < 1e-6);
+        assert!((letterboxed - l.radius_frac_for(sbs) * 2.0).abs() < 1e-6);
+        // Degenerate geometry must not produce NaN/inf.
+        assert_eq!(l.radius_uv(sbs, 1000.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn loupe_disc_is_larger_in_split_than_side_by_side() {
+        let l = Loupe::default();
+        let sbs = l.radius_frac_for(ViewMode::SideBySide);
+        let split = l.radius_frac_for(ViewMode::Split);
+
+        // Both panes are full canvas height in either mode, so these fractions are
+        // directly comparable as on-screen sizes.
+        assert!((sbs - l.radius_frac * 1.2).abs() < 1e-6, "side-by-side is 20% over base");
+        assert!((split - l.radius_frac * 2.0).abs() < 1e-6, "split is double the base");
+        assert!(split > sbs, "the bisected split disc must be the larger of the two");
+
+        // The mode multiplier must survive the conversion into uv space, not just
+        // exist on its own.
+        let uv = |m| l.radius_uv(m, 800.0, 600.0);
+        assert!((uv(ViewMode::Split) / uv(ViewMode::SideBySide) - 2.0 / 1.2).abs() < 1e-5);
+    }
+
     use super::*;
 
     #[test]

@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use eframe::egui;
 use vicomp_audio::{db_to_gain, ActiveSource, AudioEngine, MIN_DB};
-use vicomp_core::{frame_index_at, PlaybackClock, Seconds, VideoInfo, ViewMode};
+use vicomp_core::{frame_index_at, Loupe, PlaybackClock, Seconds, VideoInfo, ViewMode};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools, FfmpegVersion};
 use vicomp_decode::{default_prober, Decoder, Frame, FrameWorker, Prober};
-use vicomp_render::{fit_quad_scale, CompositorResources, VideoCallback};
+use vicomp_render::{fit_quad_scale, CompositorResources, LoupeView, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
 
@@ -270,6 +270,36 @@ fn paint_ffmpeg_icon(painter: &egui::Painter, rect: egui::Rect) {
     }
 }
 
+/// Down-chevron marking a split button's dropdown half. Brightens while its menu
+/// is open so the button shows the menu's state, not just its own.
+fn paint_dropdown_arrow(painter: &egui::Painter, rect: egui::Rect, open: bool) {
+    let colour = if open { egui::Color32::WHITE } else { egui::Color32::from_gray(170) };
+    let c = rect.center();
+    let (w, h) = (3.5, 2.5);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(c.x - w, c.y - h),
+            egui::pos2(c.x + w, c.y - h),
+            egui::pos2(c.x, c.y + h),
+        ],
+        colour,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Magnifier glyph for the loupe toolbar button: a circle plus a handle, dimmed
+/// when the loupe is off so the button's state reads at a glance.
+fn paint_loupe_icon(painter: &egui::Painter, rect: egui::Rect, enabled: bool) {
+    let colour = if enabled { egui::Color32::WHITE } else { egui::Color32::from_gray(140) };
+    let stroke = egui::Stroke::new(1.4, colour);
+    let c = rect.center() - egui::vec2(1.5, 1.0);
+    let r = rect.height().min(rect.width()).min(16.0) * 0.30;
+    painter.circle_stroke(c, r, stroke);
+    // Handle, running down-right from the rim at 45°.
+    let off = r * std::f32::consts::FRAC_1_SQRT_2;
+    painter.line_segment([c + egui::vec2(off, off), c + egui::vec2(off + 4.0, off + 4.0)], stroke);
+}
+
 fn paint_view_mode_icon(painter: &egui::Painter, rect: egui::Rect, mode: ViewMode) {
     let icon = egui::Rect::from_center_size(
         rect.center(),
@@ -497,6 +527,11 @@ struct App {
     split: f32,
     /// Whether the toolbar's view-mode dropdown is open.
     view_mode_menu_open: bool,
+    /// Cursor-following magnifier over the video. Placement is derived per frame
+    /// from the pointer, so only the settings live here.
+    loupe: Loupe,
+    /// Whether the toolbar's loupe-magnification dropdown is open.
+    loupe_menu_open: bool,
     /// Audio output, slaved to the clock. `None` if no output device was available
     /// at startup — the app then just runs silently.
     audio: Option<AudioEngine>,
@@ -560,6 +595,8 @@ impl App {
             view_mode: ViewMode::default(),
             split: 0.5,
             view_mode_menu_open: false,
+            loupe: Loupe::default(),
+            loupe_menu_open: false,
             audio: AudioEngine::new(),
             audio_active_slot: None,
             vol_active: [false, false],
@@ -1096,7 +1133,30 @@ impl eframe::App for App {
                 if i.key_pressed(egui::Key::Enter) {
                     self.clock.seek(0.0);
                 }
+                // Escape dismisses the loupe. It is a transient inspection overlay,
+                // so the same key that closes a dialog should put it away.
+                if i.key_pressed(egui::Key::Escape) {
+                    self.loupe.enabled = false;
+                    self.loupe_menu_open = false;
+                }
             });
+        }
+
+        // Wheel and trackpad pinch drive the magnification while the loupe is up.
+        // Only while it is up: otherwise these would silently accumulate, and the
+        // loupe would reappear at some magnification the user never chose. Pan is
+        // deliberately absent — the disc tracks the cursor, so there is nothing to
+        // pan.
+        if self.loupe.enabled {
+            /// Per wheel notch. egui reports ~50 logical units for one detent.
+            const ZOOM_STEP: f32 = 1.2;
+            let (scroll, pinch) = root.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            if scroll.abs() > f32::EPSILON {
+                self.loupe.zoom_by(ZOOM_STEP.powf(scroll / 50.0));
+            }
+            if (pinch - 1.0).abs() > f32::EPSILON {
+                self.loupe.zoom_by(pinch);
+            }
         }
 
         self.update_frames();
@@ -1109,6 +1169,12 @@ impl eframe::App for App {
             // height and font sizes drive layout below, so scaling them here is
             // enough to grow both rows and everything sized off them together.
             const TOOLBAR_SCALE: f32 = 1.1;
+            // The transport and seek rows are centered on *this* rect, i.e. the
+            // window, rather than on the space left over beside the view-mode and
+            // loupe buttons — otherwise every control added to the left edge shoves
+            // them further right. Captured before the nested layouts, where
+            // `max_rect` would only report the inner column's width.
+            let toolbar_rect = ui.max_rect();
             let style = ui.style_mut();
             for font_id in style.text_styles.values_mut() {
                 font_id.size *= TOOLBAR_SCALE;
@@ -1207,15 +1273,134 @@ impl eframe::App for App {
                     }
                 }
 
-                ui.label(egui::RichText::new("MODE").color(egui::Color32::from_rgb(90, 160, 255)));
+                // Loupe toggle + magnification dropdown, mirroring the view-mode
+                // control immediately to its left (same button chrome, same
+                // `Area`-on-Foreground reasoning, same click-outside-to-close).
+                // A split button: the magnifier toggles the loupe, and a narrow
+                // arrow strip beside it opens the magnification menu. Both are
+                // ordinary left-clicks — the dropdown needs a visible affordance
+                // rather than hiding on a right-click nobody would guess at. One
+                // rect is allocated and divided by hand so the two halves sit flush
+                // against each other, which `item_spacing` would otherwise prevent.
+                const LOUPE_ARROW_W: f32 = 14.0;
+                let (loupe_whole, _) = ui.allocate_exact_size(
+                    egui::vec2(view_btn_width + LOUPE_ARROW_W, total_h),
+                    egui::Sense::hover(),
+                );
+                let icon_rect =
+                    egui::Rect::from_min_size(loupe_whole.min, egui::vec2(view_btn_width, total_h));
+                let arrow_rect = egui::Rect::from_min_size(
+                    loupe_whole.min + egui::vec2(view_btn_width, 0.0),
+                    egui::vec2(LOUPE_ARROW_W, total_h),
+                );
+                let loupe_toggle =
+                    ui.interact(icon_rect, ui.id().with("loupe_toggle"), egui::Sense::click());
+                let loupe_arrow =
+                    ui.interact(arrow_rect, ui.id().with("loupe_arrow"), egui::Sense::click());
+
+                ui.painter().rect_filled(loupe_whole, 4.0, egui::Color32::from_black_alpha(130));
+                paint_loupe_icon(ui.painter(), icon_rect, self.loupe.enabled);
+                // Hairline between the two halves, so the arrow reads as its own
+                // target rather than decoration on the toggle.
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(arrow_rect.left(), arrow_rect.top() + 4.0),
+                        egui::pos2(arrow_rect.left(), arrow_rect.bottom() - 4.0),
+                    ],
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                );
+                paint_dropdown_arrow(ui.painter(), arrow_rect, self.loupe_menu_open);
+                // Highlight only the half under the pointer, so it is obvious which
+                // of the two actions a click will hit.
+                for (r, hovered) in [(icon_rect, loupe_toggle.hovered()), (arrow_rect, loupe_arrow.hovered())] {
+                    if hovered {
+                        ui.painter().rect_stroke(
+                            r,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                if loupe_toggle.clicked() {
+                    self.loupe.enabled ^= true;
+                    self.loupe_menu_open = false;
+                }
+                if loupe_arrow.clicked() {
+                    self.loupe_menu_open ^= true;
+                }
+                if self.loupe_menu_open {
+                    let nearest = self.loupe.nearest_preset();
+                    let area_resp = egui::Area::new(egui::Id::new("loupe_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(loupe_whole.left_bottom() + egui::vec2(0.0, 4.0))
+                        .show(ui.ctx(), |ui| {
+                            let menu_row_h = 24.0;
+                            let menu_size =
+                                egui::vec2(110.0, menu_row_h * Loupe::PRESETS.len() as f32);
+                            let (menu_rect, _) = ui.allocate_exact_size(menu_size, egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(menu_rect, 4.0, egui::Color32::from_black_alpha(230));
+                            ui.painter().rect_stroke(
+                                menu_rect,
+                                4.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                                egui::StrokeKind::Inside,
+                            );
+                            for (i, zoom) in Loupe::PRESETS.iter().enumerate() {
+                                let row_rect = egui::Rect::from_min_size(
+                                    menu_rect.left_top() + egui::vec2(0.0, i as f32 * menu_row_h),
+                                    egui::vec2(menu_rect.width(), menu_row_h),
+                                );
+                                let resp =
+                                    ui.interact(row_rect, ui.id().with(("loupe_row", i)), egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(row_rect, 0.0, egui::Color32::from_gray(55));
+                                }
+                                // Tick the preset the current (possibly wheel-set)
+                                // magnification sits nearest, so the menu reflects
+                                // free zooming rather than only menu selections.
+                                if (*zoom - nearest).abs() < f32::EPSILON {
+                                    ui.painter().text(
+                                        row_rect.left_center() + egui::vec2(10.0, 0.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        "\u{2713}",
+                                        egui::TextStyle::Body.resolve(ui.style()),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                                ui.painter().text(
+                                    row_rect.left_center() + egui::vec2(30.0, 0.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("{zoom:.0}\u{00d7}"),
+                                    egui::TextStyle::Body.resolve(ui.style()),
+                                    egui::Color32::from_gray(230),
+                                );
+                                if resp.clicked() {
+                                    self.loupe.set_zoom(*zoom);
+                                    // Choosing a magnification implies wanting to see it.
+                                    self.loupe.enabled = true;
+                                    self.loupe_menu_open = false;
+                                }
+                            }
+                        });
+                    let clicked_outside = ui.input(|i| i.pointer.any_click())
+                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+                            !loupe_whole.contains(pos) && !area_resp.response.rect.contains(pos)
+                        });
+                    if clicked_outside {
+                        self.loupe_menu_open = false;
+                    }
+                }
 
                 ui.vertical(|ui| {
                     // Same manual-centering technique as the seek row below: a nested
                     // `ui.horizontal` always starts flush against the left edge, so the
                     // only way to center it is to precompute its total width up front
-                    // and prepend a leading `add_space`. Centering now resolves against
-                    // this `ui.vertical`'s width (panel width minus the view-mode
-                    // button's column), not the whole panel.
+                    // and prepend a leading `add_space`. That space is measured from
+                    // `toolbar_rect`'s centre — the window's — so the row stays put as
+                    // buttons are added to the left edge, rather than being pushed
+                    // right along with the shrinking leftover column.
                     const SPEED_SLIDER_WIDTH: f32 = 120.0 * TOOLBAR_SCALE;
                     let btn_font = egui::TextStyle::Button.resolve(ui.style());
                     let btn_pad = ui.spacing().button_padding.x * 2.0;
@@ -1249,7 +1434,8 @@ impl eframe::App for App {
                         + value_w
                         + label_w
                         + spacing * 7.0;
-                    let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
+                    let pad =
+                        (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
 
                     ui.horizontal(|ui| {
                         ui.add_space(pad);
@@ -1299,7 +1485,8 @@ impl eframe::App for App {
                     }) + 10.0;
                     let spacing = ui.spacing().item_spacing.x;
                     let content_width = time_box_width + SLIDER_WIDTH + time_box_width + 2.0 * spacing;
-                    let pad = ((ui.available_width() - content_width) / 2.0).max(0.0);
+                    let pad =
+                        (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
 
                     let time_edit_id = egui::Id::new("timecode_edit");
                     let editing = ui.memory(|m| m.has_focus(time_edit_id));
@@ -1441,7 +1628,24 @@ impl eframe::App for App {
             };
             let cols = self.sources.len() as f32;
             let side_by_side_pane_w = (rect.width() - gap * (cols - 1.0)) / cols;
-            let split_x = rect.left() + rect.width() * self.split;
+            // While the loupe is up in Split mode the divider rides the cursor, so the
+            // disc is always bisected: everything left of the cursor is source A,
+            // everything right is source B, and the two magnified halves meet exactly
+            // at the point being inspected. That is the whole reason a single shared
+            // disc is useful in Split at all — parked at `self.split` it would only
+            // ever straddle both sources by coincidence.
+            //
+            // `self.split` itself is deliberately left alone, so dismissing the loupe
+            // hands the user back the divider position they had chosen.
+            let split_frac = if view_mode == ViewMode::Split && self.loupe.enabled {
+                ui.input(|i| i.pointer.hover_pos())
+                    .filter(|p| rect.contains(*p))
+                    .map(|p| ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.05, 0.95))
+                    .unwrap_or(self.split)
+            } else {
+                self.split
+            };
+            let split_x = rect.left() + rect.width() * split_frac;
             // `pane_at` is an *interaction* region: it drives hover-gating for the
             // replace/gear buttons and info bar, drop-target hit-testing, and the
             // empty-slot "Open Video…" button placement — in `SideBySide` that
@@ -1495,6 +1699,29 @@ impl eframe::App for App {
                     ViewMode::Split => Some(pane_at(slot)),
                 }
             };
+            // Loupe placement, resolved once for the whole canvas: find the picture
+            // the cursor is actually over and record the point in *its* uv space.
+            // Every pane is then given that same normalized point, which is what
+            // makes side-by-side panes magnify the same detail of each source. In
+            // `Split` both slots share one picture rect, so this resolves to a single
+            // disc on the shared canvas that the divider bisects.
+            let loupe_uv: Option<[f32; 2]> = if self.loupe.enabled {
+                ui.input(|i| i.pointer.hover_pos())
+                    .filter(|pos| rect.contains(*pos))
+                    .and_then(|pos| {
+                        (0..2).find_map(|slot| {
+                            let vr = video_rect_at(slot)?;
+                            vr.contains(pos).then(|| {
+                                [
+                                    (pos.x - vr.left()) / vr.width().max(1.0),
+                                    (pos.y - vr.top()) / vr.height().max(1.0),
+                                ]
+                            })
+                        })
+                    })
+            } else {
+                None
+            };
             // Hovering any video picture (not the letterbox around it) reveals the
             // info bar on every pane, so both sources can be compared at a glance.
             let show_info = (0..self.sources.len())
@@ -1530,8 +1757,8 @@ impl eframe::App for App {
             // is known in time to hide that loop's video overlays while it's
             // in progress — otherwise they'd fight the divider for attention
             // right as the user is trying to compare the two halves.
-            let dragging_divider = view_mode == ViewMode::Split && {
-                let x = rect.left() + rect.width() * self.split;
+            let dragging_divider = view_mode == ViewMode::Split && !self.loupe.enabled && {
+                let x = split_x;
                 let drag_rect =
                     egui::Rect::from_min_size(egui::pos2(x - 5.0, rect.top()), egui::vec2(10.0, rect.height()));
                 let resp = ui.interact(drag_rect, ui.id().with("split_divider"), egui::Sense::drag());
@@ -1617,6 +1844,27 @@ impl eframe::App for App {
                 // this slot's own half in `Split` (computed inline, rather than
                 // via the `hover_rect_at` closure above, to avoid holding a
                 // borrow of `self` across this loop's `&mut self` calls).
+                // The letterboxed picture for *this* slot. In `SideBySide` this is
+                // the same rect as `anchor` below; in `Split` it is the shared
+                // full-canvas picture, which `anchor` deliberately is not.
+                let picture = egui::Rect::from_center_size(
+                    fit_within.center(),
+                    egui::vec2(fit_within.width() * scale[0], fit_within.height() * scale[1]),
+                );
+                // The disc is sized against the pane so it stays a constant
+                // on-screen size, but the shader works in the picture's uv space —
+                // and a letterboxed picture is shorter than its pane.
+                let loupe_view = match loupe_uv {
+                    Some(center) => LoupeView {
+                        center,
+                        radius: self.loupe.radius_uv(view_mode, fit_within.height(), picture.height()),
+                        zoom: self.loupe.zoom,
+                        // Keeps the disc round on screen: uv is 0..1 on both axes,
+                        // the picture almost never is.
+                        aspect: picture.width() / picture.height().max(1.0),
+                    },
+                    None => LoupeView::default(),
+                };
                 let anchor = match view_mode {
                     ViewMode::SideBySide => egui::Rect::from_center_size(
                         fit_within.center(),
@@ -1631,7 +1879,7 @@ impl eframe::App for App {
                         ViewMode::SideBySide => {
                             ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
                                 pane,
-                                VideoCallback::new(slot, Some(frame), scale),
+                                VideoCallback::new(slot, Some(frame), scale, loupe_view),
                             ));
                         }
                         ViewMode::Split => {
@@ -1643,8 +1891,25 @@ impl eframe::App for App {
                             // viewport rect.
                             ui.painter().with_clip_rect(pane).add(eframe::egui_wgpu::Callback::new_paint_callback(
                                 rect,
-                                VideoCallback::new(slot, Some(frame), scale),
+                                VideoCallback::new(slot, Some(frame), scale, loupe_view),
                             ));
+                        }
+                    }
+                    // White rim around the disc, painted after the callback so it
+                    // sits over the video. egui strokes it antialiased, which is
+                    // both crisper and far simpler than ringing it in the shader.
+                    // In `Split` both slots share one picture rect, so only slot 0
+                    // draws or the same circle gets stroked twice.
+                    if let Some(uv) = loupe_uv {
+                        let draw = view_mode == ViewMode::SideBySide || slot == 0;
+                        if draw {
+                            let centre = picture.min
+                                + egui::vec2(uv[0] * picture.width(), uv[1] * picture.height());
+                            ui.painter().circle_stroke(
+                                centre,
+                                self.loupe.radius_frac_for(view_mode) * fit_within.height(),
+                                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                            );
                         }
                     }
                 } else {
@@ -2165,7 +2430,7 @@ impl eframe::App for App {
             // drag interaction that positions it already ran above, before the
             // loop — see `dragging_divider`.
             if view_mode == ViewMode::Split {
-                let x = rect.left() + rect.width() * self.split;
+                let x = split_x;
                 let (top, bottom) = (egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom()));
                 // Two-pass line — dark outline plus a light center — so it stays
                 // visible against arbitrary bright or dark video content.
@@ -2177,9 +2442,11 @@ impl eframe::App for App {
                 // A drag-handle hint that rides the line at the pointer's height
                 // whenever it's anywhere over the canvas — not just the divider's
                 // own narrow hit-strip — so the divider reads as draggable before
-                // the user has stumbled onto its exact pixel line.
+                // the user has stumbled onto its exact pixel line. Suppressed while
+                // the loupe drives the divider: advertising a drag that is disabled
+                // (and would fight the cursor anyway) is worse than no hint.
                 if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-                    if rect.contains(pointer) {
+                    if rect.contains(pointer) && !self.loupe.enabled {
                         let handle_w = 16.0;
                         let handle_h = 26.0;
                         let handle_y = pointer.y.clamp(rect.top() + handle_h / 2.0, rect.bottom() - handle_h / 2.0);

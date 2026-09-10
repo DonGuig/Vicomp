@@ -8,6 +8,12 @@
 
 struct Uniforms {
     quad_scale     : vec2<f32>,
+    // Cursor loupe: a magnified disc over the picture, the rest left at fit.
+    // `loupe_center` is in picture-uv; `loupe_radius` is in uv-Y units and <= 0
+    // means the loupe is off. `loupe_aspect` (picture width/height on screen)
+    // corrects the distance test so the disc is round on screen — uv runs 0..1 on
+    // both axes, but the picture almost never does.
+    loupe_center   : vec2<f32>,
     depth_scale    : f32,   // undoes R16Unorm's /65535 down to the source's real bit depth
     // Sample-range normalization, precomputed per source on the CPU (see
     // `range_constants` in compositor.rs) because the correct values depend on the
@@ -17,6 +23,9 @@ struct Uniforms {
     luma_gain      : f32,   // scales Y up to 0..1 after luma_black (1.0 for full range)
     chroma_neutral : f32,   // the neutral chroma code, 2^(bits-1) over the peak code
     chroma_gain    : f32,   // scales Cb/Cr to ±0.5 after chroma_neutral (1.0 for full)
+    loupe_radius   : f32,
+    loupe_zoom     : f32,
+    loupe_aspect   : f32,
     yuv_matrix     : u32,   // 0 = BT.601, 1 = BT.709, 2 = BT.2020 non-constant
     is_rgb         : u32,   // 1 = planes are G,B,R (ffmpeg gbrp*) — skip the YUV matrix
 };
@@ -50,14 +59,42 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
     return out;
 }
 
+// Snap a uv to the centre of the texel containing it. Sampling a linear-filtered
+// texture exactly at a texel centre returns that texel unblended, which gives
+// nearest-neighbour magnification without binding a second sampler. The loupe is an
+// inspection tool, so inside the disc we want to see real pixel structure rather
+// than a smooth interpolation of it.
+fn snap_to_texel(uv : vec2<f32>, dims : vec2<u32>) -> vec2<f32> {
+    let size = vec2<f32>(dims);
+    return (floor(uv * size) + vec2<f32>(0.5)) / size;
+}
+
 @fragment
 fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
+    // Inside the disc, sample a magnified window centred on the cursor; outside, the
+    // picture is untouched. Chroma planes are snapped with their own dimensions,
+    // which differ from luma under 4:2:0/4:2:2.
+    var uv_y = in.uv;
+    var uv_c = in.uv;
+    if (u.loupe_radius > 0.0) {
+        let d = length((in.uv - u.loupe_center) * vec2<f32>(u.loupe_aspect, 1.0));
+        if (d <= u.loupe_radius) {
+            // Magnification contracts toward the cursor: `mag` always lies between
+            // `loupe_center` and `in.uv`, both of which are within the quad's 0..1
+            // uv, so the disc can never sample off the picture and needs no edge
+            // handling. Near a border it just shows less magnified area, not smear.
+            let mag = u.loupe_center + (in.uv - u.loupe_center) / u.loupe_zoom;
+            uv_y = snap_to_texel(mag, textureDimensions(tex_y));
+            uv_c = snap_to_texel(mag, textureDimensions(tex_u));
+        }
+    }
+
     // depth_scale undoes R16Unorm's /65535 down to the source's real bit depth, so a
     // sample of either texture format lands as `code / (2^bits - 1)` — the domain the
     // range constants below are computed against.
-    let p0 = textureSample(tex_y, samp, in.uv).r * u.depth_scale;
-    let p1 = textureSample(tex_u, samp, in.uv).r * u.depth_scale;
-    let p2 = textureSample(tex_v, samp, in.uv).r * u.depth_scale;
+    let p0 = textureSample(tex_y, samp, uv_y).r * u.depth_scale;
+    let p1 = textureSample(tex_u, samp, uv_c).r * u.depth_scale;
+    let p2 = textureSample(tex_v, samp, uv_c).r * u.depth_scale;
 
     if (u.is_rgb == 1u) {
         // ffmpeg's gbrp* plane order is G, B, R (planes 0/1/2), and full-range —

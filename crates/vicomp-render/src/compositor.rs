@@ -5,12 +5,33 @@ use std::sync::Arc;
 
 use vicomp_decode::{ColorRange, ColorSpace, Frame, PixelFormat, PixelLayout};
 
-/// Uniform block matching `Uniforms` in `shader.wgsl` (std140-compatible, 48 bytes —
-/// std140 rounds struct size up to a multiple of 16).
+/// Where this pane's loupe disc sits, in that pane's picture-uv space. `radius <= 0`
+/// (the default) means no loupe — every field is ignored by the shader.
+///
+/// Placement is per-pane rather than global because side-by-side panes are separate
+/// rects: the *same* normalized `center` in both is exactly what makes them show the
+/// same detail of each source.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoupeView {
+    /// Cursor position in picture-uv (0..1 across the letterboxed picture).
+    pub center: [f32; 2],
+    /// Disc radius in uv-Y units. Zero or negative disables the loupe.
+    pub radius: f32,
+    /// Magnification inside the disc.
+    pub zoom: f32,
+    /// Picture width/height as drawn, so the disc is round on screen rather than
+    /// stretched into an ellipse by the uv space's own aspect.
+    pub aspect: f32,
+}
+
+/// Uniform block matching `Uniforms` in `shader.wgsl` (std140-compatible, 64 bytes —
+/// std140 rounds struct size up to a multiple of 16). Both `vec2`s sit at 8-byte
+/// aligned offsets (0 and 8), which std140 requires.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     quad_scale: [f32; 2],
+    loupe_center: [f32; 2],
     /// Multiplies each plane's normalized sample so 8/10/12-bit sources land in the
     /// same `code / (2^bits - 1)` domain the range constants below assume: `1.0`
     /// for `R8Unorm` planes (already /255), `65535.0 / (2^bits - 1)` for `R16Unorm`
@@ -24,6 +45,9 @@ struct Uniforms {
     luma_gain: f32,
     chroma_neutral: f32,
     chroma_gain: f32,
+    loupe_radius: f32,
+    loupe_zoom: f32,
+    loupe_aspect: f32,
     /// Which YUV→RGB matrix the shader should use: 0 = BT.601, 1 = BT.709,
     /// 2 = BT.2020. Derived from [`ColorSpace`] by an exhaustive match in
     /// [`Uniforms::new`], so a new variant is a compile error rather than a silent
@@ -31,7 +55,7 @@ struct Uniforms {
     yuv_matrix: u32,
     /// 1 = planes are G,B,R (ffmpeg `gbrp*`) — shader skips the YUV matrix.
     is_rgb: u32,
-    _pad: [u32; 3],
+    _pad: [u32; 2],
 }
 
 /// GPU textures, bind group, and uniforms for one source, sized to that source's
@@ -212,7 +236,13 @@ impl Uniforms {
     /// follows from the source's own pixel format and colour interpretation, so
     /// routing all construction through here keeps the render path and the tests
     /// deriving the colour constants identically.
-    fn new(quad_scale: [f32; 2], format: PixelFormat, full_range: bool, space: ColorSpace) -> Self {
+    fn new(
+        quad_scale: [f32; 2],
+        format: PixelFormat,
+        full_range: bool,
+        space: ColorSpace,
+        loupe: LoupeView,
+    ) -> Self {
         let (luma_black, luma_gain, chroma_neutral, chroma_gain) =
             range_constants(format.bits, full_range);
         // Exhaustive on purpose: adding a `ColorSpace` variant must not silently fall
@@ -225,6 +255,10 @@ impl Uniforms {
         };
         Self {
             quad_scale,
+            loupe_center: loupe.center,
+            loupe_radius: loupe.radius,
+            loupe_zoom: loupe.zoom,
+            loupe_aspect: loupe.aspect,
             depth_scale: depth_scale(format.bits),
             luma_black,
             luma_gain,
@@ -232,7 +266,7 @@ impl Uniforms {
             chroma_gain,
             yuv_matrix,
             is_rgb: matches!(format.layout, PixelLayout::Gbr) as u32,
-            _pad: [0; 3],
+            _pad: [0; 2],
         }
     }
 }
@@ -380,14 +414,21 @@ pub struct VideoCallback {
     slot: usize,
     upload: Option<Arc<Frame>>,
     quad_scale: [f32; 2],
+    loupe: LoupeView,
 }
 
 impl VideoCallback {
     /// Build a callback for `slot`. Pass `upload = Some(frame)` when the on-screen
     /// frame changed (triggering a texture upload), or `None` to repaint the
-    /// resident frame. `quad_scale` letterboxes the video within its rect.
-    pub fn new(slot: usize, upload: Option<Arc<Frame>>, quad_scale: [f32; 2]) -> Self {
-        Self { slot, upload, quad_scale }
+    /// resident frame. `quad_scale` letterboxes the video within its rect, and
+    /// `loupe` places this pane's magnifier ([`LoupeView::default`] for none).
+    pub fn new(
+        slot: usize,
+        upload: Option<Arc<Frame>>,
+        quad_scale: [f32; 2],
+        loupe: LoupeView,
+    ) -> Self {
+        Self { slot, upload, quad_scale, loupe }
     }
 }
 
@@ -405,8 +446,13 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
                 res.upload(device, queue, self.slot, frame);
             }
             if let Some(Some(slot)) = res.slots.get(self.slot) {
-                let uniforms =
-                    Uniforms::new(self.quad_scale, slot.format, slot.full_range, slot.space);
+                let uniforms = Uniforms::new(
+                    self.quad_scale,
+                    slot.format,
+                    slot.full_range,
+                    slot.space,
+                    self.loupe,
+                );
                 queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             }
         }
@@ -593,7 +639,7 @@ mod tests {
         let frame = dec.frame_at(0.0).unwrap().unwrap();
         res.upload(&device, &queue, 0, &frame);
 
-        let uniforms = Uniforms::new([1.0, 1.0], PixelFormat::default(), false, ColorSpace::Bt709);
+        let uniforms = Uniforms::new([1.0, 1.0], PixelFormat::default(), false, ColorSpace::Bt709, LoupeView::default());
         queue.write_buffer(
             &res.slots[0].as_ref().unwrap().uniform_buffer,
             0,
@@ -741,7 +787,7 @@ mod tests {
         // whole frame is flat, so any interior pixel is representative.
         let render_center_red16 = |res: &mut CompositorResources, frame: &Frame| -> u16 {
             res.upload(&device, &queue, 0, frame);
-            let uniforms = Uniforms::new([1.0, 1.0], frame.format, true, ColorSpace::Bt709);
+            let uniforms = Uniforms::new([1.0, 1.0], frame.format, true, ColorSpace::Bt709, LoupeView::default());
             queue.write_buffer(
                 &res.slots[0].as_ref().unwrap().uniform_buffer,
                 0,
@@ -914,7 +960,7 @@ mod tests {
                 &queue,
                 &mut res,
                 &frame,
-                Uniforms::new([1.0, 1.0], fmt, full, ColorSpace::Bt709),
+                Uniforms::new([1.0, 1.0], fmt, full, ColorSpace::Bt709, LoupeView::default()),
                 64,
                 48,
             );
@@ -945,7 +991,7 @@ mod tests {
         let fmt = PixelFormat { layout: PixelLayout::Gbr, bits: 8 };
         let frame = flat_frame(fmt, [200, 50, 100]); // G=200, B=50, R=100
 
-        let uniforms = Uniforms::new([1.0, 1.0], fmt, true, ColorSpace::Bt709);
+        let uniforms = Uniforms::new([1.0, 1.0], fmt, true, ColorSpace::Bt709, LoupeView::default());
         let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, 64, 48);
         eprintln!("GBR mapping test: rgba={rgba:?}");
 
@@ -954,6 +1000,125 @@ mod tests {
         assert!(close(rgba[0], 100), "R channel should come from the R plane (100), got {}", rgba[0]);
         assert!(close(rgba[1], 200), "G channel should come from the G plane (200), got {}", rgba[1]);
         assert!(close(rgba[2], 50), "B channel should come from the B plane (50), got {}", rgba[2]);
+    }
+
+    /// A frame whose luma ramps left→right, so the rendered centre pixel reveals
+    /// *which* part of the picture was sampled — flat frames cannot show that.
+    fn ramp_frame() -> Frame {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let fmt = PixelFormat::default(); // 8-bit yuv420p
+        let dims = fmt.plane_dims(W, H);
+        let y: Vec<u8> = (0..H).flat_map(|_| (0..W).map(|x| (x * 4) as u8)).collect();
+        let chroma = vec![128u8; (dims[1].0 * dims[1].1) as usize];
+        Frame {
+            pts: 0.0,
+            width: W,
+            height: H,
+            format: fmt,
+            range: ColorRange::Full,
+            space: ColorSpace::Bt709,
+            planes: vec![y, chroma.clone(), chroma],
+            strides: vec![W as usize, dims[1].0 as usize, dims[1].0 as usize],
+        }
+    }
+
+    /// The loupe must magnify *inside* its disc, leave everything outside untouched,
+    /// and keep the point under the cursor exactly where it is. All three are read
+    /// off the rendered centre pixel of a horizontal luma ramp: the brightness there
+    /// says which column was sampled.
+    #[test]
+    fn loupe_magnifies_only_inside_its_disc() {
+        let Some((_guard, device, queue)) = test_device(false) else { return };
+        let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let fmt = PixelFormat::default();
+        let frame = ramp_frame();
+
+        // 64x48 picture, so the aspect correction makes a horizontal uv offset of
+        // 0.25 read as a distance of 0.25 * (64/48) = 0.333 from the disc's centre.
+        let aspect = 64.0 / 48.0;
+        let render = |res: &mut CompositorResources, loupe: LoupeView| {
+            render_center_rgba8(
+                &device,
+                &queue,
+                res,
+                &frame,
+                Uniforms::new([1.0, 1.0], fmt, true, ColorSpace::Bt709, loupe),
+                64,
+                48,
+            )[0]
+        };
+
+        let plain = render(&mut res, LoupeView::default());
+
+        // Disc centred left of the picture centre, wide enough (0.5 > 0.333) to cover
+        // the centre pixel: that pixel now samples near uv 0.25 instead of 0.5, so it
+        // must come out darker along the ramp.
+        let off_centre =
+            LoupeView { center: [0.25, 0.5], radius: 0.5, zoom: 8.0, aspect };
+        let magnified = render(&mut res, off_centre);
+        assert!(
+            magnified < plain,
+            "inside the disc the centre pixel should sample nearer uv 0.25 (darker); \
+             got {magnified} vs {plain} unmagnified"
+        );
+
+        // Same disc, but too small (0.2 < 0.333) to reach the centre pixel — which
+        // must therefore render exactly as it did with no loupe at all.
+        let too_small = LoupeView { radius: 0.2, ..off_centre };
+        assert_eq!(
+            render(&mut res, too_small),
+            plain,
+            "outside the disc the picture must be untouched"
+        );
+
+        // The point under the cursor is the fixed point of the magnification, so a
+        // disc centred on the picture centre leaves the centre pixel alone however
+        // hard it zooms.
+        for zoom in [2.0, 8.0, 32.0] {
+            let centred = LoupeView { center: [0.5, 0.5], radius: 0.5, zoom, aspect };
+            assert_eq!(
+                render(&mut res, centred),
+                plain,
+                "at {zoom}x the point under the cursor moved"
+            );
+        }
+    }
+
+    /// Pins every `Uniforms` field's byte offset against the WGSL struct in
+    /// `shader.wgsl`. A mismatch here does not fail to compile and does not crash —
+    /// the shader simply reinterprets neighbouring bytes, which is how adding the
+    /// loupe fields once made `yuv_matrix` read `loupe_aspect` (0.0 → `0u`) and
+    /// render every source as BT.601. Update both sides together, in this order.
+    #[test]
+    fn uniform_layout_matches_the_shader_struct() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        // (field offset, name as it appears in shader.wgsl)
+        let fields = [
+            (offset_of!(Uniforms, quad_scale), 0, "quad_scale: vec2<f32>"),
+            (offset_of!(Uniforms, loupe_center), 8, "loupe_center: vec2<f32>"),
+            (offset_of!(Uniforms, depth_scale), 16, "depth_scale: f32"),
+            (offset_of!(Uniforms, luma_black), 20, "luma_black: f32"),
+            (offset_of!(Uniforms, luma_gain), 24, "luma_gain: f32"),
+            (offset_of!(Uniforms, chroma_neutral), 28, "chroma_neutral: f32"),
+            (offset_of!(Uniforms, chroma_gain), 32, "chroma_gain: f32"),
+            (offset_of!(Uniforms, loupe_radius), 36, "loupe_radius: f32"),
+            (offset_of!(Uniforms, loupe_zoom), 40, "loupe_zoom: f32"),
+            (offset_of!(Uniforms, loupe_aspect), 44, "loupe_aspect: f32"),
+            (offset_of!(Uniforms, yuv_matrix), 48, "yuv_matrix: u32"),
+            (offset_of!(Uniforms, is_rgb), 52, "is_rgb: u32"),
+        ];
+        for (got, want, name) in fields {
+            assert_eq!(got, want, "{name} is at byte {got}, shader expects {want}");
+        }
+
+        // std140 rounds a uniform struct up to a multiple of 16; the tail `_pad`
+        // exists purely to make the Rust side agree with that.
+        assert_eq!(size_of::<Uniforms>(), 64, "uniform block size drifted from the shader's");
+        assert_eq!(size_of::<Uniforms>() % 16, 0, "std140 requires a multiple of 16");
+        // Both vec2s must land on 8-byte boundaries, which the offsets above encode.
+        assert!(align_of::<Uniforms>() <= 8);
     }
 
     /// Checks all three YUV→RGB matrices against reference values computed
@@ -987,7 +1152,7 @@ mod tests {
                 &queue,
                 &mut res,
                 &frame,
-                Uniforms::new([1.0, 1.0], fmt, true, space),
+                Uniforms::new([1.0, 1.0], fmt, true, space, LoupeView::default()),
                 64,
                 48,
             );
@@ -1046,7 +1211,13 @@ mod tests {
 
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         let uniforms =
-            Uniforms::new([1.0, 1.0], format, matches!(frame.range, ColorRange::Full), frame.space);
+            Uniforms::new(
+            [1.0, 1.0],
+            format,
+            matches!(frame.range, ColorRange::Full),
+            frame.space,
+            LoupeView::default(),
+        );
         let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, frame.width, frame.height);
         eprintln!("{env_var}: center pixel rgba={rgba:?}");
         assert_ne!(rgba, [0, 0, 0, 255], "{env_var}: rendered center pixel is pure black — render likely failed");
