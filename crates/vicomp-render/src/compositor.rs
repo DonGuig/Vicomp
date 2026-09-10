@@ -5,23 +5,30 @@ use std::sync::Arc;
 
 use vicomp_decode::{ColorRange, ColorSpace, Frame, PixelFormat, PixelLayout};
 
-/// Uniform block matching `Uniforms` in `shader.wgsl` (std140-compatible, 32 bytes —
+/// Uniform block matching `Uniforms` in `shader.wgsl` (std140-compatible, 48 bytes —
 /// std140 rounds struct size up to a multiple of 16).
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     quad_scale: [f32; 2],
-    range_full: u32,
-    space_709: u32,
     /// Multiplies each plane's normalized sample so 8/10/12-bit sources land in the
-    /// same 0..1 "8-bit-equivalent" domain before the range/matrix math runs: `1.0`
+    /// same `code / (2^bits - 1)` domain the range constants below assume: `1.0`
     /// for `R8Unorm` planes (already /255), `65535.0 / (2^bits - 1)` for `R16Unorm`
     /// planes (raw value is right-justified in the 16-bit word, so `R16Unorm`'s
     /// implicit /65535 needs undoing up to the source's real bit depth).
     depth_scale: f32,
+    /// Sample-range normalization — see [`range_constants`], which computes all four
+    /// from the source's bit depth *and* range. They are precomputed here rather than
+    /// written as literals in the shader because the correct values differ per depth.
+    luma_black: f32,
+    luma_gain: f32,
+    chroma_neutral: f32,
+    chroma_gain: f32,
+    /// 0 = BT.601, 1 = BT.709.
+    space_709: u32,
     /// 1 = planes are G,B,R (ffmpeg `gbrp*`) — shader skips the YUV matrix.
     is_rgb: u32,
-    _pad: [u32; 2],
+    _pad: [u32; 3],
 }
 
 /// GPU textures, bind group, and uniforms for one source, sized to that source's
@@ -39,8 +46,10 @@ struct VideoSlot {
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
-    /// Color interpretation of the resident frame, captured at upload.
-    range_full: u32,
+    /// Color interpretation of the resident frame, captured at upload. Kept as the
+    /// source's own range/matrix rather than as finished uniform values, since the
+    /// range constants also depend on `format.bits`.
+    full_range: bool,
     space_709: u32,
     last_pts: Option<f64>,
 }
@@ -189,9 +198,61 @@ impl CompositorResources {
         write_plane(queue, &s.y, &frame.planes[0], frame.strides[0], dims[0].0, dims[0].1);
         write_plane(queue, &s.u, &frame.planes[1], frame.strides[1], dims[1].0, dims[1].1);
         write_plane(queue, &s.v, &frame.planes[2], frame.strides[2], dims[2].0, dims[2].1);
-        s.range_full = matches!(frame.range, ColorRange::Full) as u32;
+        s.full_range = matches!(frame.range, ColorRange::Full);
         s.space_709 = matches!(frame.space, ColorSpace::Bt709) as u32;
         s.last_pts = Some(frame.pts);
+    }
+}
+
+impl Uniforms {
+    /// Build the full uniform block for one source. Everything except `quad_scale`
+    /// follows from the source's own pixel format and colour interpretation, so
+    /// routing all construction through here keeps the render path and the tests
+    /// deriving the colour constants identically.
+    fn new(quad_scale: [f32; 2], format: PixelFormat, full_range: bool, space_709: u32) -> Self {
+        let (luma_black, luma_gain, chroma_neutral, chroma_gain) =
+            range_constants(format.bits, full_range);
+        Self {
+            quad_scale,
+            depth_scale: depth_scale(format.bits),
+            luma_black,
+            luma_gain,
+            chroma_neutral,
+            chroma_gain,
+            space_709,
+            is_rgb: matches!(format.layout, PixelLayout::Gbr) as u32,
+            _pad: [0; 3],
+        }
+    }
+}
+
+/// Sample-range normalization constants as `(luma_black, luma_gain, chroma_neutral,
+/// chroma_gain)`, for samples already normalized to `code / (2^bits - 1)`.
+///
+/// These are derived rather than hardcoded because the familiar 8-bit fractions do
+/// **not** carry to other depths: the limited-range endpoints scale as `16 << (bits-8)`
+/// while the peak code is `2^bits - 1`, and that `- 1` makes the ratios diverge (the
+/// 8-bit `255/219` gain is 0.29% off at 10-bit and 0.37% off at 12-bit).
+///
+/// `chroma_neutral` is the subtle one. Neutral chroma is the code `2^(bits-1)` — 128
+/// at 8-bit, i.e. `128/255 = 0.501961`, *not* `0.5`. Centring on a flat `0.5` leaves
+/// half a code value of chroma on every neutral pixel, which the BT.709 matrix turns
+/// into roughly +1 on R and B: pure black rendered as `RGB(1, 0, 1)` and mid-grey as
+/// `(129, 128, 129)`. Both ranges share the same neutral; only the gain differs.
+///
+/// Reference: ITU-T H.273 — narrow range is `219·2^(bits-8)·E + 16·2^(bits-8)` for
+/// luma and `224·2^(bits-8)·E + 2^(bits-1)` for chroma; full range is `(2^bits - 1)·E`
+/// for luma and `(2^bits - 1)·E + 2^(bits-1)` for chroma.
+fn range_constants(bits: u8, full_range: bool) -> (f32, f32, f32, f32) {
+    let bits = bits.clamp(8, 16) as u32;
+    let peak = ((1u32 << bits) - 1) as f32;
+    let neutral = (1u32 << (bits - 1)) as f32 / peak;
+    if full_range {
+        // Full range already spans 0..peak, so only the chroma centring applies.
+        (0.0, 1.0, neutral, 1.0)
+    } else {
+        let step = (1u32 << (bits - 8)) as f32;
+        (16.0 * step / peak, peak / (219.0 * step), neutral, peak / (224.0 * step))
     }
 }
 
@@ -271,7 +332,7 @@ impl VideoSlot {
             bind_group,
             uniform_buffer,
             uniform_bind_group,
-            range_full: 0,
+            full_range: false,
             space_709: 1,
             last_pts: None,
         }
@@ -333,14 +394,8 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
                 res.upload(device, queue, self.slot, frame);
             }
             if let Some(Some(slot)) = res.slots.get(self.slot) {
-                let uniforms = Uniforms {
-                    quad_scale: self.quad_scale,
-                    range_full: slot.range_full,
-                    space_709: slot.space_709,
-                    depth_scale: depth_scale(slot.format.bits),
-                    is_rgb: matches!(slot.format.layout, PixelLayout::Gbr) as u32,
-                    _pad: [0; 2],
-                };
+                let uniforms =
+                    Uniforms::new(self.quad_scale, slot.format, slot.full_range, slot.space_709);
                 queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             }
         }
@@ -527,14 +582,7 @@ mod tests {
         let frame = dec.frame_at(0.0).unwrap().unwrap();
         res.upload(&device, &queue, 0, &frame);
 
-        let uniforms = Uniforms {
-            quad_scale: [1.0, 1.0],
-            range_full: 0,
-            space_709: 1,
-            depth_scale: 1.0,
-            is_rgb: 0,
-            _pad: [0; 2],
-        };
+        let uniforms = Uniforms::new([1.0, 1.0], PixelFormat::default(), false, 1);
         queue.write_buffer(
             &res.slots[0].as_ref().unwrap().uniform_buffer,
             0,
@@ -682,14 +730,7 @@ mod tests {
         // whole frame is flat, so any interior pixel is representative.
         let render_center_red16 = |res: &mut CompositorResources, frame: &Frame| -> u16 {
             res.upload(&device, &queue, 0, frame);
-            let uniforms = Uniforms {
-                quad_scale: [1.0, 1.0],
-                range_full: 1,
-                space_709: 1,
-                depth_scale: depth_scale(frame.format.bits),
-                is_rgb: 0,
-                _pad: [0; 2],
-            };
+            let uniforms = Uniforms::new([1.0, 1.0], frame.format, true, 1);
             queue.write_buffer(
                 &res.slots[0].as_ref().unwrap().uniform_buffer,
                 0,
@@ -792,6 +833,92 @@ mod tests {
         Frame { pts: 0.0, width: W, height: H, format, range: ColorRange::Full, space: ColorSpace::Bt709, planes, strides }
     }
 
+    /// Pins the sample-range constants against the ITU-T H.273 definitions at every
+    /// depth we decode. The 8-bit limited values are the familiar ones; the 10/12-bit
+    /// ones deliberately differ from them, which is the whole point of deriving them.
+    #[test]
+    fn range_constants_match_the_spec_at_every_depth() {
+        // (bits, full_range) -> (luma_black, luma_gain, chroma_neutral, chroma_gain)
+        for (bits, full) in [(8u8, false), (10, false), (12, false), (8, true), (10, true), (12, true)] {
+            let (black, gain, neutral, cgain) = range_constants(bits, full);
+            let peak = ((1u32 << bits) - 1) as f32;
+            let step = (1u32 << (bits - 8)) as f32;
+            let want_neutral = (1u32 << (bits - 1)) as f32 / peak;
+
+            assert!((neutral - want_neutral).abs() < 1e-6, "{bits}-bit neutral");
+            // Neutral is never a flat 0.5 — that is the bug this guards against.
+            assert!(neutral > 0.5, "{bits}-bit neutral must sit above 0.5, got {neutral}");
+
+            if full {
+                assert_eq!((black, gain, cgain), (0.0, 1.0, 1.0), "{bits}-bit full range");
+            } else {
+                assert!((black - 16.0 * step / peak).abs() < 1e-6, "{bits}-bit black");
+                assert!((gain - peak / (219.0 * step)).abs() < 1e-6, "{bits}-bit luma gain");
+                assert!((cgain - peak / (224.0 * step)).abs() < 1e-6, "{bits}-bit chroma gain");
+            }
+        }
+
+        // The 8-bit limited constants are exactly the classic fractions...
+        let (black, gain, neutral, cgain) = range_constants(8, false);
+        assert!((black - 16.0 / 255.0).abs() < 1e-6);
+        assert!((gain - 255.0 / 219.0).abs() < 1e-6);
+        assert!((cgain - 255.0 / 224.0).abs() < 1e-6);
+        assert!((neutral - 128.0 / 255.0).abs() < 1e-6);
+
+        // ...and 10/12-bit are measurably *not* those, which is why reusing the 8-bit
+        // literals in the shader skewed deeper sources (~0.29% / ~0.37% on the gain).
+        for (bits, want_err) in [(10u8, 0.0029f32), (12, 0.0037)] {
+            let (_, gain, _, _) = range_constants(bits, false);
+            let err = ((255.0 / 219.0) - gain).abs() / gain;
+            assert!((err - want_err).abs() < 0.0005, "{bits}-bit gain drift was {err}");
+        }
+    }
+
+    /// Neutral chroma (`Cb == Cr == 2^(bits-1)`) must render as a true grey — equal R,
+    /// G and B. Regression test for centring chroma on a flat `0.5` instead of the
+    /// real neutral code, which left half a code value of chroma on every pixel and
+    /// tinted greys and blacks magenta: pure black came out `RGB(1, 0, 1)` and
+    /// mid-grey `(129, 128, 129)`.
+    #[test]
+    fn neutral_chroma_renders_neutral_grey() {
+        let Some((_guard, device, queue)) = test_device(false) else { return };
+        let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let fmt = PixelFormat::default();
+
+        // (label, Y code, full_range, expected grey level)
+        let cases = [
+            ("limited black", 16u8, false, 0u8),
+            ("limited white", 235, false, 255),
+            ("limited mid-grey", 126, false, 128),
+            ("full black", 0, true, 0),
+            ("full white", 255, true, 255),
+            ("full mid-grey", 128, true, 128),
+        ];
+        for (label, luma, full, want) in cases {
+            let mut frame = flat_frame(fmt, [luma, 128, 128]);
+            // Distinct pts so `upload` never short-circuits on the resident frame.
+            frame.pts = luma as f64 + if full { 0.5 } else { 0.0 };
+            let px = render_center_rgba8(
+                &device,
+                &queue,
+                &mut res,
+                &frame,
+                Uniforms::new([1.0, 1.0], fmt, full, 1),
+                64,
+                48,
+            );
+            eprintln!("{label}: Y={luma} full={full} -> {:?}", &px[..3]);
+            assert_eq!(px[0], px[1], "{label}: R != G — chroma is not neutral");
+            assert_eq!(px[1], px[2], "{label}: G != B — chroma is not neutral");
+            // Rounding through an 8-bit target leaves at most a code of slack.
+            assert!(
+                (px[0] as i32 - want as i32).abs() <= 1,
+                "{label}: expected ~{want}, got {}",
+                px[0]
+            );
+        }
+    }
+
     /// Proves the shader's `is_rgb == 1u` (GBR/RGB) branch is actually reachable and
     /// maps ffmpeg's G,B,R plane order (planes 0/1/2 — see [`PixelLayout::Gbr`]'s doc
     /// comment) onto output R,G,B correctly. This path had no test coverage at all
@@ -807,7 +934,7 @@ mod tests {
         let fmt = PixelFormat { layout: PixelLayout::Gbr, bits: 8 };
         let frame = flat_frame(fmt, [200, 50, 100]); // G=200, B=50, R=100
 
-        let uniforms = Uniforms { quad_scale: [1.0, 1.0], range_full: 1, space_709: 1, depth_scale: 1.0, is_rgb: 1, _pad: [0; 2] };
+        let uniforms = Uniforms::new([1.0, 1.0], fmt, true, 1);
         let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, 64, 48);
         eprintln!("GBR mapping test: rgba={rgba:?}");
 
@@ -834,7 +961,7 @@ mod tests {
         // differences to actually show up in the output.
         let frame = flat_frame(PixelFormat::default(), [128, 200, 70]); // Y, U(Cb), V(Cr)
 
-        let base = Uniforms { quad_scale: [1.0, 1.0], range_full: 1, space_709: 1, depth_scale: 1.0, is_rgb: 0, _pad: [0; 2] };
+        let base = Uniforms::new([1.0, 1.0], PixelFormat::default(), true, 1);
         let rgba_709 = render_center_rgba8(&device, &queue, &mut res, &frame, base, 64, 48);
         let rgba_601 = render_center_rgba8(&device, &queue, &mut res, &frame, Uniforms { space_709: 0, ..base }, 64, 48);
         eprintln!("space_709 branch test: bt709={rgba_709:?} bt601={rgba_601:?}");
@@ -878,14 +1005,12 @@ mod tests {
         let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0");
 
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let uniforms = Uniforms {
-            quad_scale: [1.0, 1.0],
-            range_full: matches!(frame.range, ColorRange::Full) as u32,
-            space_709: matches!(frame.space, ColorSpace::Bt709) as u32,
-            depth_scale: depth_scale(format.bits),
-            is_rgb: matches!(format.layout, PixelLayout::Gbr) as u32,
-            _pad: [0; 2],
-        };
+        let uniforms = Uniforms::new(
+            [1.0, 1.0],
+            format,
+            matches!(frame.range, ColorRange::Full),
+            matches!(frame.space, ColorSpace::Bt709) as u32,
+        );
         let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, frame.width, frame.height);
         eprintln!("{env_var}: center pixel rgba={rgba:?}");
         assert_ne!(rgba, [0, 0, 0, 255], "{env_var}: rendered center pixel is pure black — render likely failed");

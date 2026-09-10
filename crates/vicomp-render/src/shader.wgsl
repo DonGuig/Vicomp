@@ -7,11 +7,18 @@
 // as whatever egui already painted (a dark panel background).
 
 struct Uniforms {
-    quad_scale  : vec2<f32>,
-    range_full  : u32,   // 0 = limited (16..235), 1 = full (0..255)
-    space_709   : u32,   // 0 = BT.601, 1 = BT.709
-    depth_scale : f32,   // undoes R16Unorm's /65535 down to the source's real bit depth
-    is_rgb      : u32,   // 1 = planes are G,B,R (ffmpeg gbrp*) — skip the YUV matrix
+    quad_scale     : vec2<f32>,
+    depth_scale    : f32,   // undoes R16Unorm's /65535 down to the source's real bit depth
+    // Sample-range normalization, precomputed per source on the CPU (see
+    // `range_constants` in compositor.rs) because the correct values depend on the
+    // source's bit depth as well as its range — hardcoding 8-bit fractions here
+    // silently skewed 10/12-bit sources.
+    luma_black     : f32,   // black level to subtract from Y (0.0 for full range)
+    luma_gain      : f32,   // scales Y up to 0..1 after luma_black (1.0 for full range)
+    chroma_neutral : f32,   // the neutral chroma code, 2^(bits-1) over the peak code
+    chroma_gain    : f32,   // scales Cb/Cr to ±0.5 after chroma_neutral (1.0 for full)
+    space_709      : u32,   // 0 = BT.601, 1 = BT.709
+    is_rgb         : u32,   // 1 = planes are G,B,R (ffmpeg gbrp*) — skip the YUV matrix
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
@@ -45,10 +52,9 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
 
 @fragment
 fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
-    // depth_scale undoes R16Unorm's /65535 down to the source's real bit depth, so
-    // 8/10/12-bit planes all land in the same "normalized to own max" 0..1 domain
-    // the range/matrix math below already assumes (16/255, 219/255, etc. are
-    // fractions of full range, not tied to 8 bits specifically).
+    // depth_scale undoes R16Unorm's /65535 down to the source's real bit depth, so a
+    // sample of either texture format lands as `code / (2^bits - 1)` — the domain the
+    // range constants below are computed against.
     let p0 = textureSample(tex_y, samp, in.uv).r * u.depth_scale;
     let p1 = textureSample(tex_u, samp, in.uv).r * u.depth_scale;
     let p2 = textureSample(tex_v, samp, in.uv).r * u.depth_scale;
@@ -59,16 +65,14 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(clamp(vec3<f32>(p2, p0, p1), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    var y = p0;
-    var cb = p1 - 0.5;
-    var cr = p2 - 0.5;
-
-    if (u.range_full == 0u) {
-        // Expand limited range to full.
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        cb = cb * (255.0 / 224.0);
-        cr = cr * (255.0 / 224.0);
-    }
+    // Both ranges take the same shape, differing only in the constants, so there is
+    // no branch here. Note chroma is centred on `chroma_neutral`, NOT on 0.5: the
+    // neutral code is exactly 2^(bits-1), which is 128/255 at 8 bits — subtracting a
+    // flat 0.5 left half a code value of chroma on every neutral pixel, tinting
+    // greys and blacks magenta.
+    let y = (p0 - u.luma_black) * u.luma_gain;
+    let cb = (p1 - u.chroma_neutral) * u.chroma_gain;
+    let cr = (p2 - u.chroma_neutral) * u.chroma_gain;
 
     var rgb : vec3<f32>;
     if (u.space_709 == 1u) {

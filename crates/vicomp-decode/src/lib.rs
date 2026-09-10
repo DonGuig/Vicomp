@@ -163,7 +163,12 @@ impl Decoder for SyntheticDecoder {
             width: w,
             height: h,
             format: PixelFormat::default(),
-            range: ColorRange::default(),
+            // The pattern is generated across the full 0..255 code range (the luma
+            // ramp wraps the whole byte, the markers are 255, and the chroma
+            // gradients span 0..255), so it is genuinely full-range data. Tagging it
+            // limited would make the renderer expand it again and clip both ends of
+            // the ramp — the opposite of what a test pattern should show.
+            range: ColorRange::Full,
             space: ColorSpace::default(),
             planes: vec![y, u, v],
             strides: vec![wu, cw, cw],
