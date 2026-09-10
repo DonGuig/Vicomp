@@ -1802,16 +1802,24 @@ impl eframe::App for App {
                 }
                 resp.dragged()
             };
+            // Pane-anchored overlays — the empty-slot "Open Video…" button, and each
+            // slot's replace/gear/speaker buttons and info bar — are hidden while the
+            // user is concentrating on the picture rather than on the chrome around
+            // it. That covers a divider drag in progress, and the loupe in either view
+            // mode: it is a focused inspection tool, and hover-triggered buttons
+            // appearing over the frame compete with the very detail being inspected.
+            // In Split the loupe also drives the divider, so leaving them visible had
+            // them re-anchoring and jittering on every redraw.
+            let pane_overlays_hidden = dragging_divider || self.loupe.enabled;
 
             for slot in 0..self.sources.len() {
                 let pane = pane_at(slot);
                 ui.painter().rect_filled(pane, 0.0, egui::Color32::from_gray(15));
                 let drop_hover = dragging_files && drop_target == Some(slot);
                 if self.sources[slot].is_none() {
-                    // Hidden while the split divider is being dragged, along with
-                    // the replace/gear/info overlays below, so nothing competes
-                    // with the video for attention mid-drag.
-                    if !dragging_divider {
+                    // Hidden along with the replace/gear/info overlays below whenever
+                    // the panes are shifting under them — see `pane_overlays_hidden`.
+                    if !pane_overlays_hidden {
                         // Sober, muted-blue "Open Video…" button, sized well above the
                         // rest of the UI's buttons so it reads as the primary way in.
                         // Painted by hand rather than via `egui::Button`: the fill needs
@@ -1980,7 +1988,7 @@ impl eframe::App for App {
                 let gear_w = 24.0;
                 let has_room_for_replace = anchor.width() >= margin * 2.0 + replace_w;
                 let has_room_for_gear = anchor.width() >= margin * 3.0 + replace_w + gear_w;
-                if ui.rect_contains_pointer(anchor) && !dragging_divider && has_room_for_replace {
+                if ui.rect_contains_pointer(anchor) && !pane_overlays_hidden && has_room_for_replace {
                     let btn_rect = egui::Rect::from_min_size(
                         anchor.left_top() + egui::vec2(margin, margin),
                         egui::vec2(replace_w, 24.0),
@@ -2016,7 +2024,7 @@ impl eframe::App for App {
                 // visible whenever the popup is open, even off-hover, so dragging
                 // the offset value doesn't yank the panel out from under the pointer
                 // the moment the mouse strays off the picture.
-                if !dragging_divider && has_room_for_gear && (ui.rect_contains_pointer(anchor) || self.settings_open[slot]) {
+                if !pane_overlays_hidden && has_room_for_gear && (ui.rect_contains_pointer(anchor) || self.settings_open[slot]) {
                     let gear_rect = egui::Rect::from_min_size(
                         anchor.right_top() + egui::vec2(-margin - gear_w, margin),
                         egui::vec2(gear_w, 24.0),
@@ -2043,9 +2051,19 @@ impl eframe::App for App {
                     }
 
                     if self.settings_open[slot] {
+                        // Placed beside the gear rather than under it, so it opens
+                        // *into* the picture instead of down across it. Narrower than
+                        // it used to be: the contents are one drag field plus a 36px
+                        // unit combo, which never needed 172px. The left edge is
+                        // clamped inside the picture, which only bites on a pane too
+                        // narrow to seat the panel and the gear side by side.
+                        const PANEL: egui::Vec2 = egui::vec2(140.0, 52.0);
                         let panel_rect = egui::Rect::from_min_size(
-                            egui::pos2(gear_rect.right() - 172.0, gear_rect.bottom() + 4.0),
-                            egui::vec2(172.0, 52.0),
+                            egui::pos2(
+                                (gear_rect.left() - 4.0 - PANEL.x).max(anchor.left() + margin),
+                                gear_rect.top(),
+                            ),
+                            PANEL,
                         );
                         ui.painter()
                             .rect_filled(panel_rect, 4.0, egui::Color32::from_black_alpha(210));
@@ -2137,7 +2155,7 @@ impl eframe::App for App {
                 let is_active = self.audio_active_slot == Some(slot);
                 // Shown only while hovering this pane (like the replace/gear buttons),
                 // plus while its own volume slider is mid-drag so it isn't yanked away.
-                let show_speaker = !dragging_divider
+                let show_speaker = !pane_overlays_hidden
                     && has_room_for_gear
                     && !self.settings_open[slot]
                     && (ui.rect_contains_pointer(anchor) || self.vol_active[slot]);
@@ -2181,9 +2199,16 @@ impl eframe::App for App {
                     // Volume panel, revealed while the pointer is over the speaker or
                     // the panel, or while its slider is being dragged. Independent of
                     // the gear popup — volume lives here, not in the gear settings.
+                    // Beside the speaker, matching the gear panel above it. Kept at
+                    // its original width — the slider needs the travel to be usable,
+                    // unlike the gear panel's drag field.
+                    const PANEL: egui::Vec2 = egui::vec2(168.0, 46.0);
                     let panel_rect = egui::Rect::from_min_size(
-                        egui::pos2(speaker_rect.right() - 168.0, speaker_rect.bottom() + 4.0),
-                        egui::vec2(168.0, 46.0),
+                        egui::pos2(
+                            (speaker_rect.left() - 4.0 - PANEL.x).max(anchor.left() + margin),
+                            speaker_rect.top(),
+                        ),
+                        PANEL,
                     );
                     let show_panel = src.info.has_audio
                         && (ui.rect_contains_pointer(speaker_rect)
@@ -2251,7 +2276,7 @@ impl eframe::App for App {
                     );
                 }
 
-                if show_info && !dragging_divider {
+                if show_info && !pane_overlays_hidden {
                     // Displayed metadata comes from the prober (MediaInfo), which is
                     // richer than the decoder's decode-geometry info.
                     let meta = &src.info;
