@@ -17,7 +17,7 @@ struct Uniforms {
     luma_gain      : f32,   // scales Y up to 0..1 after luma_black (1.0 for full range)
     chroma_neutral : f32,   // the neutral chroma code, 2^(bits-1) over the peak code
     chroma_gain    : f32,   // scales Cb/Cr to ±0.5 after chroma_neutral (1.0 for full)
-    space_709      : u32,   // 0 = BT.601, 1 = BT.709
+    yuv_matrix     : u32,   // 0 = BT.601, 1 = BT.709, 2 = BT.2020 non-constant
     is_rgb         : u32,   // 1 = planes are G,B,R (ffmpeg gbrp*) — skip the YUV matrix
 };
 
@@ -74,8 +74,19 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     let cb = (p1 - u.chroma_neutral) * u.chroma_gain;
     let cr = (p2 - u.chroma_neutral) * u.chroma_gain;
 
+    // Coefficients are the standard inverses of each spec's luma weights (Kr, Kb):
+    // BT.601 (0.299, 0.114), BT.709 (0.2126, 0.0722), BT.2020 (0.2627, 0.0593).
     var rgb : vec3<f32>;
-    if (u.space_709 == 1u) {
+    if (u.yuv_matrix == 2u) {
+        // BT.2020 non-constant luminance. Matrix only — Vicomp does not convert
+        // BT.2020's wider primaries or its PQ/HLG transfer, so HDR material still
+        // won't look right; this just stops it also using the wrong matrix.
+        rgb = vec3<f32>(
+            y + 1.4746 * cr,
+            y - 0.16455 * cb - 0.57135 * cr,
+            y + 1.8814 * cb,
+        );
+    } else if (u.yuv_matrix == 1u) {
         rgb = vec3<f32>(
             y + 1.5748 * cr,
             y - 0.1873 * cb - 0.4681 * cr,

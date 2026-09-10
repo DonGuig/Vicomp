@@ -24,8 +24,11 @@ struct Uniforms {
     luma_gain: f32,
     chroma_neutral: f32,
     chroma_gain: f32,
-    /// 0 = BT.601, 1 = BT.709.
-    space_709: u32,
+    /// Which YUV→RGB matrix the shader should use: 0 = BT.601, 1 = BT.709,
+    /// 2 = BT.2020. Derived from [`ColorSpace`] by an exhaustive match in
+    /// [`Uniforms::new`], so a new variant is a compile error rather than a silent
+    /// mis-render.
+    yuv_matrix: u32,
     /// 1 = planes are G,B,R (ffmpeg `gbrp*`) — shader skips the YUV matrix.
     is_rgb: u32,
     _pad: [u32; 3],
@@ -50,7 +53,7 @@ struct VideoSlot {
     /// source's own range/matrix rather than as finished uniform values, since the
     /// range constants also depend on `format.bits`.
     full_range: bool,
-    space_709: u32,
+    space: ColorSpace,
     last_pts: Option<f64>,
 }
 
@@ -199,7 +202,7 @@ impl CompositorResources {
         write_plane(queue, &s.u, &frame.planes[1], frame.strides[1], dims[1].0, dims[1].1);
         write_plane(queue, &s.v, &frame.planes[2], frame.strides[2], dims[2].0, dims[2].1);
         s.full_range = matches!(frame.range, ColorRange::Full);
-        s.space_709 = matches!(frame.space, ColorSpace::Bt709) as u32;
+        s.space = frame.space;
         s.last_pts = Some(frame.pts);
     }
 }
@@ -209,9 +212,17 @@ impl Uniforms {
     /// follows from the source's own pixel format and colour interpretation, so
     /// routing all construction through here keeps the render path and the tests
     /// deriving the colour constants identically.
-    fn new(quad_scale: [f32; 2], format: PixelFormat, full_range: bool, space_709: u32) -> Self {
+    fn new(quad_scale: [f32; 2], format: PixelFormat, full_range: bool, space: ColorSpace) -> Self {
         let (luma_black, luma_gain, chroma_neutral, chroma_gain) =
             range_constants(format.bits, full_range);
+        // Exhaustive on purpose: adding a `ColorSpace` variant must not silently fall
+        // through to some other matrix (a `matches!(.., Bt709)` here once meant a new
+        // variant would have rendered as BT.601).
+        let yuv_matrix = match space {
+            ColorSpace::Bt601 => 0,
+            ColorSpace::Bt709 => 1,
+            ColorSpace::Bt2020 => 2,
+        };
         Self {
             quad_scale,
             depth_scale: depth_scale(format.bits),
@@ -219,7 +230,7 @@ impl Uniforms {
             luma_gain,
             chroma_neutral,
             chroma_gain,
-            space_709,
+            yuv_matrix,
             is_rgb: matches!(format.layout, PixelLayout::Gbr) as u32,
             _pad: [0; 3],
         }
@@ -333,7 +344,7 @@ impl VideoSlot {
             uniform_buffer,
             uniform_bind_group,
             full_range: false,
-            space_709: 1,
+            space: ColorSpace::Bt709,
             last_pts: None,
         }
     }
@@ -395,7 +406,7 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
             }
             if let Some(Some(slot)) = res.slots.get(self.slot) {
                 let uniforms =
-                    Uniforms::new(self.quad_scale, slot.format, slot.full_range, slot.space_709);
+                    Uniforms::new(self.quad_scale, slot.format, slot.full_range, slot.space);
                 queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             }
         }
@@ -582,7 +593,7 @@ mod tests {
         let frame = dec.frame_at(0.0).unwrap().unwrap();
         res.upload(&device, &queue, 0, &frame);
 
-        let uniforms = Uniforms::new([1.0, 1.0], PixelFormat::default(), false, 1);
+        let uniforms = Uniforms::new([1.0, 1.0], PixelFormat::default(), false, ColorSpace::Bt709);
         queue.write_buffer(
             &res.slots[0].as_ref().unwrap().uniform_buffer,
             0,
@@ -730,7 +741,7 @@ mod tests {
         // whole frame is flat, so any interior pixel is representative.
         let render_center_red16 = |res: &mut CompositorResources, frame: &Frame| -> u16 {
             res.upload(&device, &queue, 0, frame);
-            let uniforms = Uniforms::new([1.0, 1.0], frame.format, true, 1);
+            let uniforms = Uniforms::new([1.0, 1.0], frame.format, true, ColorSpace::Bt709);
             queue.write_buffer(
                 &res.slots[0].as_ref().unwrap().uniform_buffer,
                 0,
@@ -903,7 +914,7 @@ mod tests {
                 &queue,
                 &mut res,
                 &frame,
-                Uniforms::new([1.0, 1.0], fmt, full, 1),
+                Uniforms::new([1.0, 1.0], fmt, full, ColorSpace::Bt709),
                 64,
                 48,
             );
@@ -934,7 +945,7 @@ mod tests {
         let fmt = PixelFormat { layout: PixelLayout::Gbr, bits: 8 };
         let frame = flat_frame(fmt, [200, 50, 100]); // G=200, B=50, R=100
 
-        let uniforms = Uniforms::new([1.0, 1.0], fmt, true, 1);
+        let uniforms = Uniforms::new([1.0, 1.0], fmt, true, ColorSpace::Bt709);
         let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, 64, 48);
         eprintln!("GBR mapping test: rgba={rgba:?}");
 
@@ -945,30 +956,59 @@ mod tests {
         assert!(close(rgba[2], 50), "B channel should come from the B plane (50), got {}", rgba[2]);
     }
 
-    /// Proves the shader's `space_709 == 0u` (BT.601) branch is reachable and
-    /// produces a genuinely different result from BT.709 for the same input — this
-    /// branch had no test coverage at all before (both other render tests use
-    /// BT.709). Doesn't check the BT.601 coefficients against a reference
-    /// implementation (out of scope here); only that the uniform actually selects a
-    /// different code path rather than being a dead/no-op branch.
+    /// Checks all three YUV→RGB matrices against reference values computed
+    /// independently from each spec's luma weights — BT.601 (Kr 0.299, Kb 0.114),
+    /// BT.709 (0.2126, 0.0722), BT.2020 (0.2627, 0.0593). This catches a transposed
+    /// branch, a mistyped coefficient, and a dead branch, which a mere "they differ"
+    /// assertion would not.
+    ///
+    /// The input is deliberately chosen so no channel clips: a clipped channel reads
+    /// 255 for every matrix and discriminates nothing.
     #[test]
-    fn space_709_uniform_selects_a_different_matrix() {
+    fn each_yuv_matrix_matches_its_reference_values() {
         let Some((_guard, device, queue)) = test_device(false) else { return };
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let fmt = PixelFormat::default();
 
-        // Y mid-gray, Cb/Cr pushed off-neutral: both matrices agree at neutral
-        // chroma (cb == cr == 0), so this is needed for the coefficient
-        // differences to actually show up in the output.
-        let frame = flat_frame(PixelFormat::default(), [128, 200, 70]); // Y, U(Cb), V(Cr)
+        // Y mid-grey with Cb/Cr off neutral — every matrix agrees at neutral chroma
+        // (cb == cr == 0), so the coefficients only show up off-centre.
+        let frame = flat_frame(fmt, [128, 160, 96]); // Y, U(Cb), V(Cr)
 
-        let base = Uniforms::new([1.0, 1.0], PixelFormat::default(), true, 1);
-        let rgba_709 = render_center_rgba8(&device, &queue, &mut res, &frame, base, 64, 48);
-        let rgba_601 = render_center_rgba8(&device, &queue, &mut res, &frame, Uniforms { space_709: 0, ..base }, 64, 48);
-        eprintln!("space_709 branch test: bt709={rgba_709:?} bt601={rgba_601:?}");
-        assert_ne!(
-            rgba_709, rgba_601,
-            "space_709 uniform didn't change the rendered color — the BT.601 branch may be dead code"
-        );
+        // Full range, so y = Y/255 and cb/cr = (C/255 - 128/255); see `range_constants`.
+        let cases = [
+            (ColorSpace::Bt601, [83u8, 140, 185]),
+            (ColorSpace::Bt709, [78, 137, 187]),
+            (ColorSpace::Bt2020, [81, 141, 188]),
+        ];
+        let mut seen = Vec::new();
+        for (space, want) in cases {
+            let px = render_center_rgba8(
+                &device,
+                &queue,
+                &mut res,
+                &frame,
+                Uniforms::new([1.0, 1.0], fmt, true, space),
+                64,
+                48,
+            );
+            eprintln!("{space:?}: got {:?} want {want:?}", &px[..3]);
+            for (i, ch) in ["R", "G", "B"].iter().enumerate() {
+                assert!(
+                    (px[i] as i32 - want[i] as i32).abs() <= 1,
+                    "{space:?} {ch}: expected ~{}, got {} (whole pixel {:?})",
+                    want[i],
+                    px[i],
+                    &px[..3]
+                );
+            }
+            seen.push([px[0], px[1], px[2]]);
+        }
+
+        // Belt and braces: no two matrices may collapse onto the same output, which
+        // would mean a branch is unreachable however well the values matched.
+        assert_ne!(seen[0], seen[1], "BT.601 and BT.709 rendered identically");
+        assert_ne!(seen[1], seen[2], "BT.709 and BT.2020 rendered identically");
+        assert_ne!(seen[0], seen[2], "BT.601 and BT.2020 rendered identically");
     }
 
     /// Renders a real, format-verified clip through the *entire* pipeline — MediaInfo
@@ -1005,12 +1045,8 @@ mod tests {
         let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0");
 
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let uniforms = Uniforms::new(
-            [1.0, 1.0],
-            format,
-            matches!(frame.range, ColorRange::Full),
-            matches!(frame.space, ColorSpace::Bt709) as u32,
-        );
+        let uniforms =
+            Uniforms::new([1.0, 1.0], format, matches!(frame.range, ColorRange::Full), frame.space);
         let rgba = render_center_rgba8(&device, &queue, &mut res, &frame, uniforms, frame.width, frame.height);
         eprintln!("{env_var}: center pixel rgba={rgba:?}");
         assert_ne!(rgba, [0, 0, 0, 255], "{env_var}: rendered center pixel is pure black — render likely failed");

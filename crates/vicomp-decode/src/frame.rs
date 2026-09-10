@@ -169,7 +169,7 @@ impl ColorRange {
     }
 }
 
-/// Color primaries / matrix, selecting the YUV→RGB coefficients.
+/// Color matrix, selecting the YUV→RGB coefficients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorSpace {
     /// SD (BT.601).
@@ -177,6 +177,15 @@ pub enum ColorSpace {
     /// HD (BT.709) — the common default for modern content.
     #[default]
     Bt709,
+    /// UHD (BT.2020), non-constant luminance.
+    ///
+    /// This selects the *matrix* only. BT.2020 material is usually also wide-gamut
+    /// and HDR (PQ/HLG), and Vicomp handles neither primaries nor transfer today, so
+    /// a real HDR clip still won't look right — it is simply wrong for one fewer
+    /// reason. BT.2020 constant-luminance is a different derivation, not just other
+    /// coefficients; it is rare, and maps here too rather than getting its own
+    /// variant.
+    Bt2020,
 }
 
 impl ColorSpace {
@@ -184,21 +193,22 @@ impl ColorSpace {
     /// onto the enum. Matched on the leading standard name because MediaInfo
     /// qualifies several of them ("BT.601 PAL", "BT.2020 non-constant").
     ///
-    /// BT.2020 sources land on [`ColorSpace::Bt709`]: of the two matrices we
-    /// implement it is by far the closer (2020's luma weights sit near 709's, while
-    /// 601's are visibly off), so this is the least-wrong fallback until the shader
-    /// gains a real 2020 branch. Missing or unrecognized → the BT.709 default.
+    /// Both BT.2020 qualifiers ("non-constant"/"constant") map to
+    /// [`ColorSpace::Bt2020`]. Missing or unrecognized → the BT.709 default, which is
+    /// the right guess for untagged modern content.
     pub fn from_video_info(info: &VideoInfo) -> Self {
         let Some(matrix) = info.color.matrix.as_deref() else {
             return Self::default();
         };
+        let starts_with = |name: &str| {
+            matrix.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name))
+        };
         // The SD-era matrices all share BT.601's luma coefficients.
         const BT601_ALIASES: [&str; 5] = ["BT.601", "BT.470", "SMPTE 170", "SMPTE 240", "FCC"];
-        let is_601 = BT601_ALIASES
-            .iter()
-            .any(|a| matrix.get(..a.len()).is_some_and(|head| head.eq_ignore_ascii_case(a)));
-        if is_601 {
+        if BT601_ALIASES.iter().any(|a| starts_with(a)) {
             Self::Bt601
+        } else if starts_with("BT.2020") {
+            Self::Bt2020
         } else {
             Self::Bt709
         }
@@ -468,9 +478,12 @@ mod tests {
         assert_eq!(space(Some("FCC")), ColorSpace::Bt601);
         assert_eq!(space(Some("bt.601 pal")), ColorSpace::Bt601);
 
-        // BT.2020 has no matrix of its own yet; 709 is the nearer of the two we have.
-        assert_eq!(space(Some("BT.2020 non-constant")), ColorSpace::Bt709);
-        assert_eq!(space(Some("BT.2020 constant")), ColorSpace::Bt709);
+        // Both BT.2020 qualifiers select the 2020 matrix.
+        assert_eq!(space(Some("BT.2020 non-constant")), ColorSpace::Bt2020);
+        assert_eq!(space(Some("BT.2020 constant")), ColorSpace::Bt2020);
+        assert_eq!(space(Some("bt.2020 NON-CONSTANT")), ColorSpace::Bt2020);
+        // BT.2020 must not be caught by the BT.601 prefix list.
+        assert_ne!(space(Some("BT.2020")), ColorSpace::Bt601);
 
         // A prefix shorter than an alias must not panic on the slice.
         assert_eq!(space(Some("BT")), ColorSpace::Bt709);
