@@ -3,8 +3,9 @@
 // the U/V texture dimensions the Rust side binds, not this shader's math.
 //
 // The quad is generated from the vertex index (no vertex buffer). `quad_scale`
-// letterboxes the video inside its egui rect; the area outside the quad is left
-// as whatever egui already painted (a dark panel background).
+// letterboxes the video inside its egui rect; the area outside the picture is left
+// as whatever egui already painted (a dark panel background), except where the
+// loupe disc spills over it.
 
 struct Uniforms {
     quad_scale     : vec2<f32>,
@@ -52,10 +53,18 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
         vec2<f32>( 1.0,  1.0),
     );
     let c = corners[vid];
+    // While the loupe is up the quad covers the whole viewport, not just the
+    // letterboxed picture, so the disc can spill over the letterbox: a quad sized to
+    // the picture never produces a fragment there at all. uv is extrapolated to
+    // match — still 0..1 across the picture, beyond it over the letterbox — and the
+    // fragment shader discards what shouldn't be drawn. With the loupe off the quad
+    // stays picture-sized, so the plain path's edges are exactly as before.
+    let extent = select(u.quad_scale, vec2<f32>(1.0), u.loupe_radius > 0.0);
+    let p = c * extent / u.quad_scale;
     var out : VsOut;
-    out.pos = vec4<f32>(c * u.quad_scale, 0.0, 1.0);
+    out.pos = vec4<f32>(c * extent, 0.0, 1.0);
     // Flip V so texture row 0 maps to the top of the screen.
-    out.uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return out;
 }
 
@@ -69,6 +78,10 @@ fn snap_to_texel(uv : vec2<f32>, dims : vec2<u32>) -> vec2<f32> {
     return (floor(uv * size) + vec2<f32>(0.5)) / size;
 }
 
+fn on_picture(uv : vec2<f32>) -> bool {
+    return all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     // Inside the disc, sample a magnified window centred on the cursor; outside, the
@@ -79,13 +92,21 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     if (u.loupe_radius > 0.0) {
         let d = length((in.uv - u.loupe_center) * vec2<f32>(u.loupe_aspect, 1.0));
         if (d <= u.loupe_radius) {
-            // Magnification contracts toward the cursor: `mag` always lies between
-            // `loupe_center` and `in.uv`, both of which are within the quad's 0..1
-            // uv, so the disc can never sample off the picture and needs no edge
-            // handling. Near a border it just shows less magnified area, not smear.
+            // Magnification contracts toward the cursor, so `mag` lies between
+            // `loupe_center` (on the picture) and `in.uv` — which, now that the quad
+            // spans the letterbox, may not be. Where `mag` itself falls off the
+            // picture the disc is showing magnified letterbox: discard, so the panel
+            // background shows through there just as it does unmagnified, rather
+            // than smearing the clamped edge texels across it.
             let mag = u.loupe_center + (in.uv - u.loupe_center) / u.loupe_zoom;
+            if (!on_picture(mag)) {
+                discard;
+            }
             uv_y = snap_to_texel(mag, textureDimensions(tex_y));
             uv_c = snap_to_texel(mag, textureDimensions(tex_u));
+        } else if (!on_picture(in.uv)) {
+            // Letterbox outside the disc: leave egui's background alone.
+            discard;
         }
     }
 

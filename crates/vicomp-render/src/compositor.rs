@@ -547,6 +547,21 @@ mod tests {
         width: u32,
         height: u32,
     ) -> [u8; 4] {
+        render_pixel_rgba8(device, queue, res, frame, uniforms, width, height, (width / 2, height / 2))
+    }
+
+    /// [`render_center_rgba8`], reading back the pixel at `at` (x, y) instead.
+    #[allow(clippy::too_many_arguments)]
+    fn render_pixel_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        res: &mut CompositorResources,
+        frame: &Frame,
+        uniforms: Uniforms,
+        width: u32,
+        height: u32,
+        at: (u32, u32),
+    ) -> [u8; 4] {
         res.upload(device, queue, 0, frame);
         queue.write_buffer(&res.slots[0].as_ref().unwrap().uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -604,8 +619,8 @@ mod tests {
         device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
 
         let data = readback.slice(..).get_mapped_range();
-        let (cx, cy) = (width as usize / 2, height as usize / 2);
-        let idx = cy * bytes_per_row as usize + cx * 4;
+        let (px, py) = (at.0 as usize, at.1 as usize);
+        let idx = py * bytes_per_row as usize + px * 4;
         [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]]
     }
 
@@ -1083,6 +1098,55 @@ mod tests {
                 "at {zoom}x the point under the cursor moved"
             );
         }
+    }
+
+    /// The magnified disc must spill over the letterbox like the rim egui strokes
+    /// around it, rather than being cut off at the picture's edge — while the
+    /// letterbox outside the disc, and any part of the disc that magnifies letterbox
+    /// rather than picture, stays whatever was already there (the black clear here).
+    #[test]
+    fn loupe_spills_over_the_letterbox() {
+        let Some((_guard, device, queue)) = test_device(false) else { return };
+        let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let fmt = PixelFormat::default();
+        let frame = ramp_frame();
+
+        // The 64x48 picture letterboxed into a 64x96 target: it fills rows 24..72,
+        // leaving 24 rows of letterbox above and below. uv-Y units are 48px here.
+        let aspect = 64.0 / 48.0;
+        let render = |res: &mut CompositorResources, loupe: LoupeView, at: (u32, u32)| {
+            render_pixel_rgba8(
+                &device,
+                &queue,
+                res,
+                &frame,
+                Uniforms::new([1.0, 0.5], fmt, true, ColorSpace::Bt709, loupe),
+                64,
+                96,
+                at,
+            )
+        };
+        const BLACK: [u8; 4] = [0, 0, 0, 255];
+        // (16, 20) is 4px above the picture, and within 24px of a cursor just inside
+        // its top edge; (0, 2) is far enough from that cursor to be outside the disc.
+        let above = (16, 20);
+        let far = (0, 2);
+        let near_top = LoupeView { center: [0.5, 0.05], radius: 0.5, zoom: 8.0, aspect };
+
+        assert_eq!(render(&mut res, LoupeView::default(), above), BLACK, "letterbox drawn with the loupe off");
+
+        // At 8x the letterbox pixel magnifies a point back on the picture, around
+        // column 30 of the ramp — well clear of black.
+        let spilled = render(&mut res, near_top, above);
+        assert!(spilled[0] > 64, "the disc should show magnified picture over the letterbox, got {spilled:?}");
+
+        assert_eq!(render(&mut res, near_top, far), BLACK, "letterbox outside the disc must be untouched");
+
+        // Cursor right on the top edge: a pixel above it magnifies a point above the
+        // picture too, which is letterbox, and must be left alone rather than smeared
+        // with the clamped top row.
+        let on_edge = LoupeView { center: [0.5, 0.0], ..near_top };
+        assert_eq!(render(&mut res, on_edge, (32, 12)), BLACK, "magnified letterbox must stay background");
     }
 
     /// Pins every `Uniforms` field's byte offset against the WGSL struct in
