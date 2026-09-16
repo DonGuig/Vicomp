@@ -39,7 +39,7 @@ ffmpeg fallback for probing.
 Playback, per-source offsets, side-by-side / draggable-split view modes,
 frame-accurate stepping, source-adaptive pixel formats (8/10/12-bit ×
 4:2:0/4:2:2/4:4:4, or native RGB), and audio (single-source solo, stereo,
-per-source volume) are all in place. Target platforms are macOS and Windows;
-Linux is postponed.
+per-source volume) are all in place. Vicomp targets macOS and Windows
+only; Linux is not supported.
 
 See `CLAUDE.md` for full architecture notes and settled decisions.

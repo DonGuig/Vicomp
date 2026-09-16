@@ -100,5 +100,6 @@ above.
   `uniform_layout_matches_the_shader_struct`.
 - Timeline stretches with per-source offsets, which is **incompatible with honoring a
   file's own timecode**; `VideoInfo.timecode_start` is captured but not shown in the GUI.
-- Target platforms: **macOS + Windows** (Linux postponed).
+- Target platforms: **macOS + Windows** only. **There will be no Linux support** — a
+  settled decision, not a postponement; don't add Linux-specific code paths or CI.
 - Match surrounding code style: dense explanatory comments on the *why*, not the *what*.
