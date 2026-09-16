@@ -270,6 +270,17 @@ fn paint_ffmpeg_icon(painter: &egui::Painter, rect: egui::Rect) {
     }
 }
 
+/// Playback speeds offered by the toolbar's speed menu. A fixed list rather than a
+/// free slider: comparisons are run at a handful of familiar rates, and exact
+/// values are easier to land on and to read back.
+const SPEED_PRESETS: [f64; 8] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Menu text for a playback speed: `0.75×`, `1×` — `f64`'s `Display` already drops
+/// a trailing `.0`.
+fn speed_label(rate: f64) -> String {
+    format!("{rate}×")
+}
+
 /// Down-chevron marking a split button's dropdown half. Brightens while its menu
 /// is open so the button shows the menu's state, not just its own.
 fn paint_dropdown_arrow(painter: &egui::Painter, rect: egui::Rect, open: bool) {
@@ -1423,7 +1434,6 @@ impl eframe::App for App {
                     // `toolbar_rect`'s centre — the window's — so the row stays put as
                     // buttons are added to the left edge, rather than being pushed
                     // right along with the shrinking leftover column.
-                    const SPEED_SLIDER_WIDTH: f32 = 120.0 * TOOLBAR_SCALE;
                     let btn_font = egui::TextStyle::Button.resolve(ui.style());
                     let btn_pad = ui.spacing().button_padding.x * 2.0;
                     let text_w = |s: &str| {
@@ -1435,15 +1445,21 @@ impl eframe::App for App {
                     let restart_w = text_w("⏮") + btn_pad;
                     let back_w = text_w("−1f") + btn_pad;
                     let fwd_w = text_w("+1f") + btn_pad;
-                    // fixed_decimals(2) over the 0.1..=4.0 range keeps the value text a
-                    // constant width, so this estimate doesn't jitter as speed changes.
                     let body_font = egui::TextStyle::Body.resolve(ui.style());
                     let body_w = |s: &str| {
                         ui.ctx().fonts_mut(|f| {
                             f.layout_no_wrap(s.to_string(), body_font.clone(), egui::Color32::WHITE).size().x
                         })
                     };
-                    let value_w = body_w("0.00");
+                    // Sized for the widest preset label, so the combo box (and with it
+                    // this row's centring) doesn't jitter as the speed changes.
+                    let speed_w = SPEED_PRESETS
+                        .iter()
+                        .map(|r| body_w(&speed_label(*r)))
+                        .fold(0.0, f32::max)
+                        + ui.spacing().icon_width
+                        + ui.spacing().icon_spacing
+                        + btn_pad;
                     let label_w = body_w("speed");
                     const SEPARATOR_WIDTH: f32 = 6.0 * TOOLBAR_SCALE;
                     let spacing = ui.spacing().item_spacing.x;
@@ -1452,10 +1468,9 @@ impl eframe::App for App {
                         + back_w
                         + fwd_w
                         + SEPARATOR_WIDTH
-                        + SPEED_SLIDER_WIDTH
-                        + value_w
+                        + speed_w
                         + label_w
-                        + spacing * 7.0;
+                        + spacing * 6.0;
                     let pad =
                         (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
 
@@ -1478,12 +1493,16 @@ impl eframe::App for App {
                         }
 
                         ui.separator();
-                        ui.spacing_mut().slider_width = SPEED_SLIDER_WIDTH;
                         let mut rate = self.clock.rate();
-                        if ui
-                            .add(egui::Slider::new(&mut rate, 0.1..=4.0).text("speed").fixed_decimals(2))
-                            .changed()
-                        {
+                        egui::ComboBox::new("playback_speed", "speed")
+                            .width(speed_w)
+                            .selected_text(speed_label(rate))
+                            .show_ui(ui, |ui| {
+                                for preset in SPEED_PRESETS {
+                                    ui.selectable_value(&mut rate, preset, speed_label(preset));
+                                }
+                            });
+                        if rate != self.clock.rate() {
                             self.clock.set_rate(rate);
                         }
                     });
