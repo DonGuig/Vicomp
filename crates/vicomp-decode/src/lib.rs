@@ -3,9 +3,8 @@
 //! Everything the rest of the app sees is the [`Decoder`] trait producing CPU-side
 //! [`Frame`]s. Backends are interchangeable behind it:
 //!
-//! * [`ffmpeg_cli::FfmpegCliDecoder`] — pipes raw frames from a **user-supplied**
-//!   `ffmpeg` binary. This is the workhorse for broad/pro codecs and keeps FFmpeg
-//!   out of our distribution (the "bring your own FFmpeg" licensing posture).
+//! * [`ffmpeg_cli::FfmpegCliDecoder`] — pipes raw frames from an `ffmpeg` binary
+//!   bundled with the app. This is the workhorse for broad/pro codecs.
 //! * [`SyntheticDecoder`] — a dependency-free test-pattern generator used to
 //!   exercise the render/clock pipeline without any media or external tools.
 //!
@@ -24,6 +23,42 @@ pub use threaded::FrameWorker;
 use std::path::PathBuf;
 
 use vicomp_core::{Seconds, VideoInfo};
+
+/// Find one of the CLI tools Vicomp ships with (`ffmpeg`, `mediainfo`), preferring
+/// the bundled copy over whatever is on `PATH`: first next to the running
+/// executable (where a packaged build places it — `Contents/MacOS/` in a macOS
+/// `.app`, beside the `.exe` on Windows), then, in debug builds only, the repo's
+/// `app/vicomp/vendor/<tool>/<platform>/` folder so `cargo run` works with no
+/// packaging step, and only then `PATH`. A packaged build should always hit the
+/// first tier; the `PATH` fallback exists for a dev checkout without the vendor
+/// binaries dropped in, and is why the result is still an `Option`.
+pub(crate) fn locate_bundled(tool: &str) -> Option<PathBuf> {
+    let file = if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() };
+
+    let exe = std::env::current_exe().ok();
+    if let Some(candidate) = exe.as_deref().and_then(|e| e.parent()).map(|d| d.join(&file)) {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let platform_dir = if cfg!(windows) { "windows" } else { "macos" };
+        // CARGO_MANIFEST_DIR is .../crates/vicomp-decode; the vendor folder lives
+        // under app/vicomp at the workspace root, two levels up.
+        let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/vicomp/vendor")
+            .join(tool)
+            .join(platform_dir)
+            .join(&file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    which(tool)
+}
 
 /// Locate an executable on `PATH` (cross-platform, honoring `PATHEXT` on Windows).
 /// Shared by the decode and probe backends, which each shell out to a CLI tool.

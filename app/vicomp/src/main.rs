@@ -1,164 +1,32 @@
 //! Vicomp — side-by-side video comparison. Phase 1 (first slice): open up to two
-//! videos (via a user-supplied ffmpeg) and play them side by side, synchronized
+//! videos (decoded by the bundled ffmpeg) and play them side by side, synchronized
 //! by the master clock with a per-source time offset.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
 use vicomp_audio::{db_to_gain, ActiveSource, AudioEngine, MIN_DB};
 use vicomp_core::{frame_index_at, Loupe, PlaybackClock, Seconds, VideoInfo, ViewMode};
-use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools, FfmpegVersion};
+use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
 use vicomp_decode::{default_prober, Decoder, Frame, FrameWorker, Prober};
 use vicomp_render::{fit_quad_scale, CompositorResources, LoupeView, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
 
-/// The one colour that means "something is wrong": the ffmpeg button when no binary
-/// is resolved, the install dialog's error line, and the error toast's border. Warm
+/// The one colour that means "something is wrong": the error toast's border. Warm
 /// enough to read as a warning against the dark chrome without the alarm of pure red.
 const WARNING: egui::Color32 = egui::Color32::from_rgb(230, 120, 90);
 
-// Where the missing-ffmpeg dialog points users to grab a statically-linked build.
-// The two macOS pages each carry both Apple Silicon and Intel builds, and the two
-// Windows pages each carry ready-to-run win64 builds, so both pairs are shown as
-// plain "option 1 / option 2" mirrors rather than per-architecture links.
-const FFMPEG_DOWNLOAD_URL_MACOS_1: &str = "https://osxexperts.net/";
-const FFMPEG_DOWNLOAD_URL_MACOS_2: &str = "https://ffmpeg.martin-riedl.de/";
-const FFMPEG_DOWNLOAD_URL_WINDOWS_1: &str = "https://www.gyan.dev/ffmpeg/builds/";
-const FFMPEG_DOWNLOAD_URL_WINDOWS_2: &str = "https://github.com/BtbN/FFmpeg-Builds/releases";
-// Advanced-route references shown on macOS.
-const HOMEBREW_URL: &str = "https://brew.sh";
-const MACPORTS_URL: &str = "https://www.macports.org";
-
-/// Where the active ffmpeg came from, shown as a flag in the manager window.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FfmpegSource {
-    /// Imported by the user and living in Vicomp's own managed `bin/` folder.
-    Managed,
-    /// Found on `PATH` or in a well-known system install location.
-    System,
-}
-
-/// The ffmpeg binary Vicomp is currently using, plus everything the UI needs to
-/// describe it (the toolbar indicator + manager window). Built by [`resolve_ffmpeg`].
-struct FfmpegInstall {
-    tools: FfmpegTools,
-    path: PathBuf,
-    source: FfmpegSource,
-    version: FfmpegVersion,
-}
-
-/// Basename of the managed binary (platform-correct extension).
-fn ffmpeg_file_name() -> &'static str {
-    if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    }
-}
-
-/// Vicomp's managed binary directory: the per-user app-data dir + `Vicomp/bin`
-/// (macOS `~/Library/Application Support/Vicomp/bin`, Windows
-/// `%LOCALAPPDATA%\Vicomp\bin`). `None` only if the OS has no such dir.
-fn managed_ffmpeg_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("Vicomp").join("bin"))
-}
-
-fn managed_ffmpeg_path() -> Option<PathBuf> {
-    managed_ffmpeg_dir().map(|d| d.join(ffmpeg_file_name()))
-}
-
-/// Well-known absolute locations to probe after `PATH`. Crucial on macOS: an app
-/// launched from Finder/Dock inherits only a minimal `PATH` (no Homebrew/MacPorts),
-/// so a `PATH` scan alone misses a perfectly good `ffmpeg`. Empty on Windows, where
-/// there is no canonical install location (PATH is the only convention).
-fn system_ffmpeg_candidates() -> Vec<PathBuf> {
-    if cfg!(target_os = "macos") {
-        ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
-            .iter()
-            .map(PathBuf::from)
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Turn a candidate binary path into a validated [`FfmpegInstall`], or `None` if
-/// it isn't a working ffmpeg. `version()` doubles as the liveness check.
-fn install_from_path(path: PathBuf, source: FfmpegSource) -> Option<FfmpegInstall> {
-    let tools = FfmpegTools::from_ffmpeg(&path);
-    let version = tools.version()?;
-    Some(FfmpegInstall { tools, path, source, version })
-}
-
-/// Locate a usable ffmpeg, preferring Vicomp's managed copy, then the system:
-/// managed `bin/` → `PATH` → well-known dirs. Returns `None` when nothing usable
-/// is found (which drives the install dialog).
-fn resolve_ffmpeg() -> Option<FfmpegInstall> {
-    if let Some(managed) = managed_ffmpeg_path() {
-        if managed.is_file() {
-            if let Some(install) = install_from_path(managed, FfmpegSource::Managed) {
-                return Some(install);
-            }
-        }
-    }
-    if let Some(tools) = FfmpegTools::locate() {
-        if let Some(install) = install_from_path(tools.ffmpeg, FfmpegSource::System) {
-            return Some(install);
-        }
-    }
-    for candidate in system_ffmpeg_candidates() {
-        if candidate.is_file() {
-            if let Some(install) = install_from_path(candidate, FfmpegSource::System) {
-                return Some(install);
-            }
-        }
-    }
-    None
-}
-
-/// Copy `src` into the managed `bin/` folder as our `ffmpeg`, make it runnable,
-/// and adopt it — returning the validated [`FfmpegInstall`] on success or a
-/// human-readable error to show in the dialog. On macOS the copied file's
-/// `com.apple.quarantine` flag is cleared so a freshly-downloaded static build
-/// isn't blocked by Gatekeeper (the user explicitly chose this file).
-fn import_ffmpeg(src: &Path) -> Result<FfmpegInstall, String> {
-    let dir = managed_ffmpeg_dir().ok_or("No application data directory is available on this system.")?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
-    let dest = dir.join(ffmpeg_file_name());
-    std::fs::copy(src, &dest).map_err(|e| format!("Couldn't copy the binary: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // rwx for the owner, r-x for others — a normal executable bit set.
-        if let Err(e) = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(format!("Couldn't mark the binary executable: {e}"));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Best-effort: strips the download-quarantine xattr if present. A missing
-        // attribute makes `xattr` exit non-zero, which is fine to ignore.
-        let _ = std::process::Command::new("xattr")
-            .arg("-d")
-            .arg("com.apple.quarantine")
-            .arg(&dest)
-            .output();
-    }
-
-    match install_from_path(dest.clone(), FfmpegSource::Managed) {
-        Some(install) => Ok(install),
-        None => {
-            let _ = std::fs::remove_file(&dest);
-            Err("That file doesn't look like a working ffmpeg binary.".to_string())
-        }
-    }
-}
+/// Toasted when no ffmpeg was resolved. A packaged build ships one next to the
+/// executable, so there this can only mean a damaged install; a dev build gets told
+/// where to put one instead.
+#[cfg(debug_assertions)]
+const NO_FFMPEG: &str = "No ffmpeg found: put one in app/vicomp/vendor/ffmpeg/ or on PATH";
+#[cfg(not(debug_assertions))]
+const NO_FFMPEG: &str = "No ffmpeg found next to Vicomp: the installation is incomplete";
 
 /// Global OS cursor position, queried directly instead of through winit's
 /// event queue. Needed only for drag-and-drop: winit's file-drag handling
@@ -248,37 +116,6 @@ enum OffsetUnit {
 const VIEW_MODES: [(ViewMode, &str); 2] =
     [(ViewMode::SideBySide, "Side by side"), (ViewMode::Split, "Split")];
 
-/// Small wireframe icon representing a `ViewMode`, centered within `rect`.
-/// Shared by the toolbar button's closed face and each dropdown row, so the
-/// two stay visually identical and a future mode only needs one new arm.
-/// A little film-frame glyph for the toolbar's ffmpeg-manager button: an outlined
-/// rectangle with sprocket holes down each side. Hand-painted (like the view-mode
-/// icons) so it renders identically on every platform without an icon font.
-///
-/// Painted in [`WARNING`] when `resolved` is false. That tint is the only
-/// always-visible sign that Vicomp has no decoder — everything else about a missing
-/// ffmpeg waits for a hover or a click.
-fn paint_ffmpeg_icon(painter: &egui::Painter, rect: egui::Rect, resolved: bool) {
-    let icon = egui::Rect::from_center_size(
-        rect.center(),
-        egui::vec2(rect.width().min(18.0), rect.height().min(16.0)),
-    );
-    let color = if resolved { egui::Color32::from_gray(230) } else { WARNING };
-    painter.rect_stroke(
-        icon,
-        1.0,
-        egui::Stroke::new(1.2, color),
-        egui::StrokeKind::Inside,
-    );
-    let hole = egui::vec2(2.0, 2.0);
-    for i in 0..3 {
-        let y = icon.top() + (i as f32 + 0.5) / 3.0 * icon.height();
-        for x in [icon.left() + 2.5, icon.right() - 2.5] {
-            painter.rect_filled(egui::Rect::from_center_size(egui::pos2(x, y), hole), 0.0, color);
-        }
-    }
-}
-
 /// Corner brackets for the toolbar's full-screen button: four L-shaped elbows,
 /// pointing outwards to enter and inwards to leave. The pair is the one pictogram
 /// for this that needs no label, and painting it by hand keeps it in step with the
@@ -344,6 +181,9 @@ fn paint_loupe_icon(painter: &egui::Painter, rect: egui::Rect, enabled: bool) {
     painter.line_segment([c + egui::vec2(off, off), c + egui::vec2(off + 4.0, off + 4.0)], stroke);
 }
 
+/// Small wireframe icon representing a `ViewMode`, centered within `rect`.
+/// Shared by the toolbar button's closed face and each dropdown row, so the
+/// two stay visually identical and a future mode only needs one new arm.
 fn paint_view_mode_icon(painter: &egui::Painter, rect: egui::Rect, mode: ViewMode) {
     let icon = egui::Rect::from_center_size(
         rect.center(),
@@ -579,9 +419,8 @@ struct Source {
     info: VideoInfo,
     /// Display name for the hover overlay (the opened file's name).
     name: String,
-    /// The file this slot was opened from — kept so `reload_sources_with_new_ffmpeg`
-    /// can reopen it against a different ffmpeg binary without the user re-picking
-    /// the file.
+    /// The file this slot was opened from — the audio engine opens its own ffmpeg
+    /// on it when this source is the audible one.
     path: PathBuf,
     current: Option<Arc<Frame>>,
     offset: Seconds,
@@ -613,17 +452,11 @@ struct App {
     /// to timeline position 0. Keeps a positive offset from cropping that source's
     /// lead-in instead of stretching the timeline. See `recompute_duration`.
     master_shift: Seconds,
-    /// The ffmpeg binary Vicomp decodes through, resolved at startup (managed
-    /// copy → PATH → well-known dirs) and re-resolved after an import. `None`
-    /// means no usable ffmpeg was found, which pops the install dialog.
-    ffmpeg: Option<FfmpegInstall>,
-    /// The ffmpeg manager window (path/version/specifics), opened from the toolbar.
-    ffmpeg_window_open: bool,
-    /// Whether the "remove managed ffmpeg?" confirmation is showing.
-    ffmpeg_delete_confirm: bool,
-    /// Last error from an import attempt, shown inside the install dialog.
-    ffmpeg_import_error: Option<String>,
-    /// Metadata prober (MediaInfo, else ffmpeg fallback), resolved once at startup.
+    /// The ffmpeg binary Vicomp decodes through (video and audio), resolved once at
+    /// startup: the copy bundled with the app, else `PATH`. `None` only in a dev
+    /// checkout with neither, where opening a file just toasts the reason.
+    ffmpeg: Option<FfmpegTools>,
+    /// Metadata prober (MediaInfo), resolved once at startup.
     prober: Option<Box<dyn Prober>>,
     /// Whether the wgpu device actually granted `TEXTURE_FORMAT_16BIT_NORM` (`main`
     /// only requests it when the adapter supports it, so this can be `false` on
@@ -632,7 +465,7 @@ struct App {
     supports_16bit: bool,
     /// Transient failure message floated over the video area, with the instant it
     /// was raised so it can time itself out. Only failures land here — anything
-    /// persistent (ffmpeg version, source metadata) has its own permanent surface.
+    /// persistent (source metadata) has its own permanent surface.
     toast: Option<(String, std::time::Instant)>,
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
@@ -665,10 +498,6 @@ struct App {
     pointer_stirred_at: std::time::Instant,
     /// Last pointer position seen, purely to notice that it changed.
     last_pointer: Option<egui::Pos2>,
-    /// Set when the ffmpeg manager was asked for from full screen: the deadline at
-    /// which the window may actually be created, once macOS has finished collapsing
-    /// the full-screen Space. `None` the rest of the time.
-    ffmpeg_window_after: Option<std::time::Instant>,
     /// Where the full-screen toolbar overlay was drawn last frame, so hovering it
     /// keeps it up — reaching for a button must not make the button leave.
     /// `Rect::NOTHING` whenever the overlay isn't on screen.
@@ -719,7 +548,7 @@ impl App {
             .callback_resources
             .insert(resources);
 
-        let ffmpeg = resolve_ffmpeg();
+        let ffmpeg = FfmpegTools::locate();
         let prober = default_prober();
         #[cfg(target_os = "macos")]
         let fullscreen_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -731,13 +560,12 @@ impl App {
             clock: PlaybackClock::new(0.0),
             sources: [None, None],
             master_shift: 0.0,
+            // A release always finds its bundled copy; say so up front in a dev
+            // checkout that has none, rather than only on the first failed open.
+            toast: ffmpeg.is_none().then(|| (NO_FFMPEG.to_string(), std::time::Instant::now())),
             ffmpeg,
-            ffmpeg_window_open: false,
-            ffmpeg_delete_confirm: false,
-            ffmpeg_import_error: None,
             prober,
             supports_16bit,
-            toast: None,
             time_edit: String::new(),
             info_expanded: false,
             settings_open: [false, false],
@@ -749,7 +577,6 @@ impl App {
             loupe_menu_open: false,
             pointer_stirred_at: std::time::Instant::now(),
             last_pointer: None,
-            ffmpeg_window_after: None,
             toolbar_overlay_rect: egui::Rect::NOTHING,
             #[cfg(target_os = "macos")]
             fullscreen_requested,
@@ -776,11 +603,8 @@ impl App {
     /// Shared by the file dialog and drag-and-drop: decode-open `path` and
     /// install it into `slot`, replacing whatever was there before.
     fn load_path(&mut self, slot: usize, path: std::path::PathBuf) {
-        let Some(tools) = self.ffmpeg.as_ref().map(|f| f.tools.clone()) else {
-            // Nothing to decode with. The install dialog is already up (it shows
-            // whenever `ffmpeg` is `None`); just clear any stale import error so it
-            // isn't blamed on this attempt.
-            self.ffmpeg_import_error = None;
+        let Some(tools) = self.ffmpeg.clone() else {
+            self.toast(NO_FFMPEG);
             return;
         };
         // Probe first (MediaInfo) so its bit-depth/chroma-subsampling can choose the
@@ -850,111 +674,6 @@ impl App {
         self.clock.play();
     }
 
-    /// Let the user pick an ffmpeg binary they downloaded and adopt it into the
-    /// managed folder. On success the app immediately uses it, which is also what
-    /// dismisses the install dialog; on failure the reason is shown inside it.
-    fn install_ffmpeg_from_picker(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Select an ffmpeg binary");
-        if cfg!(windows) {
-            dialog = dialog.add_filter("Executable", &["exe"]);
-        }
-        let Some(src) = dialog.pick_file() else {
-            return; // user cancelled — leave the dialog as it was
-        };
-        match import_ffmpeg(&src) {
-            Ok(install) => {
-                self.ffmpeg = Some(install);
-                self.ffmpeg_import_error = None;
-                // Sources already open captured whichever binary was active when
-                // *they* were opened (see `Source::path` / `FfmpegCliDecoder`'s own
-                // `tools`), so they'd otherwise keep decoding through the old ffmpeg
-                // until manually reloaded. Reopen them now so the switch is immediate.
-                self.reload_sources_with_new_ffmpeg();
-            }
-            Err(e) => self.ffmpeg_import_error = Some(e),
-        }
-    }
-
-    /// Reopen every loaded slot against whatever ffmpeg is now active in
-    /// `self.ffmpeg`, so a mid-session install/replace takes effect immediately
-    /// instead of only for videos opened afterward. Each slot's own sync offset is
-    /// preserved across the reopen — otherwise switching ffmpeg mid-comparison
-    /// would silently reset alignment. Explicitly clears each slot before
-    /// reopening (rather than letting `load_path` overwrite it) so this reads the
-    /// same "drop it, then reload it" way as `delete_managed_ffmpeg`.
-    fn reload_sources_with_new_ffmpeg(&mut self) {
-        let reopen: Vec<(usize, PathBuf, Seconds)> = self
-            .sources
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, s)| s.as_ref().map(|s| (slot, s.path.clone(), s.offset)))
-            .collect();
-        for (slot, _, _) in &reopen {
-            self.sources[*slot] = None;
-        }
-        for (slot, path, offset) in reopen {
-            self.load_path(slot, path);
-            if let Some(src) = self.sources[slot].as_mut() {
-                src.offset = offset;
-                src.offset_edit = offset;
-            }
-        }
-        self.recompute_duration();
-    }
-
-    /// Re-run discovery to pick up an ffmpeg installed since launch (or since the
-    /// last scan) without restarting Vicomp — mainly for finding a newly-installed
-    /// system binary. A managed copy still wins if one is present.
-    fn rescan_ffmpeg(&mut self) {
-        // Both surfaces that offer a rescan — the manager window and the install
-        // dialog — redraw from `self.ffmpeg` on the next frame, so a find closes the
-        // dialog and a miss leaves it up, with no extra state to keep in step.
-        self.ffmpeg = resolve_ffmpeg();
-        // A find is self-evident (the dialog vanishes, the manager fills in), but a
-        // miss changes nothing on screen — without this the button would look broken.
-        if self.ffmpeg.is_none() {
-            self.toast("No ffmpeg found");
-        }
-    }
-
-    /// Delete the managed ffmpeg and re-resolve, so Vicomp falls back to a system
-    /// ffmpeg if one exists. A plain unlink (not a move-to-Trash) — the file lives in
-    /// Vicomp's own Application Support folder, so this needs no macOS Finder/TCC
-    /// authorization. No-op unless the active binary is the managed one; called only
-    /// after the user confirms.
-    fn delete_managed_ffmpeg(&mut self) {
-        self.ffmpeg_delete_confirm = false;
-        let Some(path) = self
-            .ffmpeg
-            .as_ref()
-            .filter(|f| f.source == FfmpegSource::Managed)
-            .map(|f| f.path.clone())
-        else {
-            return;
-        };
-        // Each loaded source keeps its own ffmpeg decode process alive for as long as
-        // it's open, holding a lock on this binary — most visibly on Windows, which
-        // (unlike macOS/Linux) refuses to unlink an .exe that any process still has
-        // running, so the delete below would otherwise fail with access-denied. Drop
-        // every slot first: `Source`'s `FrameWorker` kills and waits on its child in
-        // `Drop`, so by the time this returns, no process still references the file.
-        self.sources = [None, None];
-        self.recompute_duration();
-        if let Err(e) = std::fs::remove_file(&path) {
-            self.toast(format!("Couldn't delete ffmpeg: {e}"));
-            return;
-        }
-        // Re-run discovery: it skips the (now-gone) managed copy and picks up a
-        // system binary if there is one. A successful fallback needs no message —
-        // the manager window now shows the system binary instead.
-        self.ffmpeg = resolve_ffmpeg();
-        if self.ffmpeg.is_none() {
-            // The install dialog takes over again by itself; clear any stale import
-            // error so it doesn't resurface next to a fresh explanation.
-            self.ffmpeg_import_error = None;
-        }
-    }
-
     /// Float a failure message over the video area. Always replaces whatever was
     /// showing: with no log anywhere to scroll back through, the newest failure is
     /// the only one worth the space.
@@ -966,10 +685,6 @@ impl App {
     /// window, holding steady before fading itself out. Drawn on its own
     /// non-interactive foreground layer so it never swallows a click meant for
     /// whatever is underneath it.
-    ///
-    /// The main window is the *only* surface for this, including for failures raised
-    /// from the ffmpeg manager's own buttons: one message in one known place beats
-    /// the same sentence appearing twice in two windows.
     fn show_toast(&mut self, ctx: &egui::Context) {
         /// Seconds at full opacity, then seconds spent fading to nothing.
         const HOLD: f32 = 4.0;
@@ -994,7 +709,7 @@ impl App {
             ctx.request_repaint();
         }
         let scale = |a: f32| (a * alpha) as u8;
-        let area = egui::Area::new(egui::Id::new("toast"))
+        egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Foreground)
             .interactable(false)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
@@ -1011,197 +726,6 @@ impl App {
                         );
                     });
             });
-        // `egui::Modal` also lives on the foreground layer and dims everything under
-        // it, so the install dialog would otherwise tint its own error toast. Force
-        // the toast above it — it's the newest thing the user needs to read.
-        ctx.move_to_top(area.response.layer_id);
-    }
-
-    /// The "Vicomp needs ffmpeg" dialog: an explanation, platform-specific download
-    /// links, and Install/Rescan buttons. **Not dismissible** — no Close button, no
-    /// Esc, no backdrop click. Without a decoder every other part of the app is
-    /// inert, so there is nothing to go back to; the dialog is shown purely as a
-    /// function of `self.ffmpeg` being `None` and disappears the instant one lands.
-    fn show_ffmpeg_dialog(&mut self, ctx: &egui::Context) {
-        if self.ffmpeg.is_some() {
-            return;
-        }
-        egui::Modal::new(egui::Id::new("ffmpeg_install_dialog")).show(ctx, |ui| {
-            // Breathing room so the content isn't tight against the modal's border.
-            egui::Frame::NONE.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                ui.set_max_width(420.0);
-                ui.heading("Vicomp needs ffmpeg");
-                ui.add_space(8.0);
-                ui.label(
-                    "Vicomp decodes video with ffmpeg, a free and open source tool, but none \
-                     was found on your system. Download a binary, then click “Install ffmpeg” \
-                     to select it — Vicomp will keep its own copy.",
-                );
-                ui.add_space(10.0);
-                if cfg!(target_os = "windows") {
-                    ui.hyperlink_to("Download ffmpeg binaries — gyan.dev", FFMPEG_DOWNLOAD_URL_WINDOWS_1);
-                    ui.hyperlink_to("Download ffmpeg binaries — BtbN builds", FFMPEG_DOWNLOAD_URL_WINDOWS_2);
-                    ui.add_space(4.0);
-                    ui.label("Either works — grab a “release”/“full” build and pick the .exe out of its bin\\ folder.");
-                } else {
-                    ui.hyperlink_to("Download ffmpeg binaries — server 1", FFMPEG_DOWNLOAD_URL_MACOS_1);
-                    ui.hyperlink_to("Download ffmpeg binaries — server 2", FFMPEG_DOWNLOAD_URL_MACOS_2);
-                    ui.add_space(4.0);
-                    ui.label("Both pages include Apple Silicon and Intel builds.");
-                    ui.add_space(8.0);
-                    // The involved routes, for users who'd rather use a package
-                    // manager or compile ffmpeg themselves.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label("If you are an experienced user, you can also install ffmpeg with ");
-                        ui.hyperlink_to("Homebrew", HOMEBREW_URL);
-                        ui.label(" or ");
-                        ui.hyperlink_to("MacPorts", MACPORTS_URL);
-                        ui.label(", or build it from source yourself.");
-                    });
-                }
-                ui.add_space(12.0);
-                if let Some(err) = &self.ffmpeg_import_error {
-                    ui.colored_label(WARNING, err);
-                    ui.add_space(8.0);
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Install ffmpeg…").clicked() {
-                        self.install_ffmpeg_from_picker();
-                    }
-                    // The manager window's Rescan is unreachable behind this modal,
-                    // so the dialog carries its own: installing ffmpeg with Homebrew
-                    // (or anything else) while Vicomp sits here has to be resolvable
-                    // without restarting the app.
-                    if ui
-                        .button("Rescan…")
-                        .on_hover_text("Look again for a system-installed ffmpeg.")
-                        .clicked()
-                    {
-                        self.rescan_ffmpeg();
-                    }
-                });
-            });
-        });
-    }
-
-    /// The ffmpeg manager: a **separate OS window** (an egui immediate viewport,
-    /// so it can be dragged around independently of the main Vicomp window) showing
-    /// the active binary's path, source flag, version and full build specifics, with
-    /// a button to swap it out. Bounded to a modest size; the long `configuration:`
-    /// line wraps rather than stretching the window.
-    fn show_ffmpeg_window(&mut self, ctx: &egui::Context) {
-        if !self.ffmpeg_window_open {
-            return;
-        }
-        let viewport_id = egui::ViewportId::from_hash_of("ffmpeg_manager_window");
-        let builder = egui::ViewportBuilder::default()
-            .with_title("ffmpeg")
-            .with_inner_size([460.0, 420.0])
-            .with_min_inner_size([340.0, 220.0]);
-        ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
-            // Fixed footer (declared before the central panel, which then fills the
-            // rest) so the action button stays visible under the scrolling specifics.
-            egui::Panel::bottom("ffmpeg_window_footer").show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let has_ffmpeg = self.ffmpeg.is_some();
-                    let label = if has_ffmpeg { "Replace…" } else { "Install ffmpeg…" };
-                    // Short, single-line tooltips: they're drawn inside this window
-                    // and can't overflow it, so long text would wrap onto the button.
-                    let replace_tip = if has_ffmpeg {
-                        "Choose a different ffmpeg for Vicomp to manage."
-                    } else {
-                        "Choose a downloaded ffmpeg for Vicomp to manage."
-                    };
-                    if ui.button(label).on_hover_text(replace_tip).clicked() {
-                        self.install_ffmpeg_from_picker();
-                    }
-                    // Pick up a system ffmpeg installed since launch without a restart.
-                    if ui
-                        .button("Rescan…")
-                        .on_hover_text("Look again for a system-installed ffmpeg.")
-                        .clicked()
-                    {
-                        self.rescan_ffmpeg();
-                    }
-                    // Only a Vicomp-managed binary is ours to remove; a system
-                    // ffmpeg is left alone.
-                    let managed = matches!(&self.ffmpeg, Some(f) if f.source == FfmpegSource::Managed);
-                    if managed
-                        && ui
-                            .button("Delete…")
-                            .on_hover_text("Remove Vicomp's managed ffmpeg copy.")
-                            .clicked()
-                    {
-                        self.ffmpeg_delete_confirm = true;
-                    }
-                });
-                ui.add_space(4.0);
-            });
-            egui::CentralPanel::default().show(ctx, |ui| match &self.ffmpeg {
-                Some(f) => {
-                    let source = match f.source {
-                        FfmpegSource::Managed => "Managed by Vicomp",
-                        FfmpegSource::System => "System binary",
-                    };
-                    egui::Grid::new("ffmpeg_info_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                        ui.label("Version");
-                        ui.label(&f.version.short);
-                        ui.end_row();
-                        ui.label("Source");
-                        ui.label(source);
-                        ui.end_row();
-                        ui.label("Path");
-                        ui.add(egui::Label::new(f.path.display().to_string()).wrap());
-                        ui.end_row();
-                    });
-                    ui.separator();
-                    ui.label("Build specifics:");
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        // Wrap (not extend) so ffmpeg's very long `configuration:`
-                        // line folds within the window instead of widening it.
-                        ui.add(egui::Label::new(egui::RichText::new(&f.version.raw).monospace()).wrap());
-                    });
-                }
-                None => {
-                    ui.label("No ffmpeg is currently available.");
-                }
-            });
-            // Confirmation for trashing the managed binary, shown over this window.
-            if self.ffmpeg_delete_confirm {
-                let modal = egui::Modal::new(egui::Id::new("ffmpeg_delete_confirm")).show(ctx, |ui| {
-                    // Breathing room so the text and buttons aren't tight against
-                    // the modal's border.
-                    egui::Frame::NONE.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                        ui.set_max_width(360.0);
-                        ui.heading("Remove managed ffmpeg?");
-                        ui.add_space(8.0);
-                        ui.label(
-                            "This will remove the ffmpeg binary managed by Vicomp. The software \
-                             will fall back to system-installed ffmpeg if there is one. Any videos \
-                             currently loaded will be closed.",
-                        );
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Delete").clicked() {
-                                self.delete_managed_ffmpeg();
-                            }
-                            if ui.button("Cancel").clicked() {
-                                self.ffmpeg_delete_confirm = false;
-                            }
-                        });
-                    });
-                });
-                if modal.should_close() {
-                    self.ffmpeg_delete_confirm = false;
-                }
-            }
-            // The window's own close button (or Cmd/Alt+W) closes the viewport.
-            if ctx.input(|i| i.viewport().close_requested()) {
-                self.ffmpeg_window_open = false;
-            }
-        });
     }
 
     /// Timeline spans to the latest source end, and position 0 is pinned to
@@ -1313,7 +837,7 @@ impl App {
         }
         // Resolve the audible source into owned parameters first, so the borrows of
         // `self.sources`/`self.clock`/`self.ffmpeg` end before we take `&mut self.audio`.
-        let ffmpeg_path = self.ffmpeg.as_ref().map(|f| f.tools.ffmpeg.clone());
+        let ffmpeg_path = self.ffmpeg.as_ref().map(|f| f.ffmpeg.clone());
         let playing_1x = self.clock.is_playing() && (self.clock.rate() - 1.0).abs() < 1e-9;
         let master = self.clock.now() - self.master_shift;
         let mut active = None;
@@ -1343,7 +867,7 @@ impl App {
         self.audio.as_mut().unwrap().update(active, expected, playing_1x && in_bounds, gain);
     }
     /// The toolbar: view-mode button, two centered rows (transport, seek/timecode),
-    /// and the loupe/full-screen/ffmpeg cluster on the right. Drawn into whatever
+    /// and the loupe/full-screen cluster on the right. Drawn into whatever
     /// `ui` it is handed — a top panel in a window, a floating overlay in full
     /// screen — so the two placements can never drift apart.
     fn show_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -1738,62 +1262,18 @@ impl App {
                 }
             });
 
-            // ffmpeg-manager button: pinned to the far right of the toolbar,
-            // spanning both rows like the view-mode button mirrors it on the
-            // left. Consuming the leftover width in a right-to-left layout keeps
+            // Full-screen toggle: pinned to the far right of the toolbar, spanning
+            // both rows like the view-mode button mirrors it on the left. It acts on
+            // the window rather than on playback, so it sits apart from the transport
+            // controls; consuming the leftover width in a right-to-left layout keeps
             // it against the panel edge without disturbing the centered transport.
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), total_h),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
-                    // Read once for both buttons in this cluster: the ffmpeg manager
-                    // has to leave full screen, and the button below toggles it.
-                    let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
-
-                    // The film-frame glyph gives no hint that this is where a
-                    // missing ffmpeg gets resolved, so the tooltip says whether
-                    // one is actually resolved — that is the question the button
-                    // exists to answer.
-                    let ffmpeg_tip = match self.ffmpeg.as_ref() {
-                        Some(_) => "FFmpeg manager",
-                        None => "FFmpeg manager — no ffmpeg found",
-                    };
-                    let ffmpeg_btn = ui
-                        .add_sized(
-                            [view_btn_width, total_h],
-                            egui::Button::new("")
-                                .fill(egui::Color32::from_black_alpha(130))
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(4.0),
-                        )
-                        .on_hover_text(ffmpeg_tip);
-                    paint_ffmpeg_icon(ui.painter(), ffmpeg_btn.rect, self.ffmpeg.is_some());
-                    if ffmpeg_btn.hovered() {
-                        ui.painter().rect_stroke(
-                            ffmpeg_btn.rect,
-                            4.0,
-                            egui::Stroke::new(1.0, egui::Color32::WHITE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    if ffmpeg_btn.clicked() {
-                        if fullscreen {
-                            // The manager is a window of its own, and a second window
-                            // has nowhere sensible to go over a full-screen Space. So
-                            // leave full screen first — the window itself follows a
-                            // beat later, once the Space is really gone.
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                            self.ffmpeg_window_after = Some(std::time::Instant::now());
-                        } else {
-                            self.ffmpeg_window_open ^= true;
-                        }
-                    }
-
-                    // Full-screen toggle, immediately left of the ffmpeg button: both
-                    // act on the window rather than on playback, so they share the
-                    // right cluster instead of sitting among the transport controls.
-                    // Its state comes from the viewport, not a field, so the icon is
+                    // State comes from the viewport, not a field, so the icon is
                     // right no matter how full screen was entered.
+                    let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
                     let chord = if cfg!(target_os = "macos") { "\u{2318}F" } else { "Ctrl+F" };
                     let fullscreen_tip = if fullscreen {
                         format!("Exit full screen ({chord})")
@@ -1915,38 +1395,6 @@ impl eframe::App for App {
             self.menu_fullscreen = fullscreen;
             if let Some(menu) = &self.menu {
                 menu.set_fullscreen(fullscreen);
-            }
-        }
-
-        // Stated as an invariant rather than as something to catch on the way in: in
-        // full screen the ffmpeg manager is simply never open. It is a second window,
-        // with the same nowhere-to-go problem that makes opening it leave full screen
-        // — so entering full screen with it up closes it, along with any confirmation
-        // it happened to be showing.
-        if fullscreen {
-            self.ffmpeg_window_open = false;
-            self.ffmpeg_delete_confirm = false;
-        }
-
-        // The deferred half of opening the ffmpeg manager from full screen. macOS
-        // calls the window "not full screen" the moment the toggle is *asked for*,
-        // while the animation still has the best part of a second left to run, and a
-        // window created during it is adopted by the dying Space — which is what left
-        // both windows stranded in a Space that would no longer collapse. There is no
-        // completion signal to wait on here (winit sets its own flag at request time),
-        // so the wait is on the clock instead.
-        const FULLSCREEN_SETTLE: std::time::Duration = std::time::Duration::from_millis(1000);
-        if let Some(asked_at) = self.ffmpeg_window_after {
-            let waited = asked_at.elapsed();
-            if fullscreen {
-                // Back in full screen before it ever opened — the user changed their
-                // mind, so drop the request rather than yanking them out again.
-                self.ffmpeg_window_after = None;
-            } else if waited >= FULLSCREEN_SETTLE {
-                self.ffmpeg_window_after = None;
-                self.ffmpeg_window_open = true;
-            } else {
-                root.ctx().request_repaint_after(FULLSCREEN_SETTLE - waited);
             }
         }
 
@@ -2932,12 +2380,9 @@ impl eframe::App for App {
             self.toolbar_overlay_rect = egui::Rect::NOTHING;
         }
 
-        // ffmpeg install dialog + manager window, drawn last so they overlay the
-        // rest. `ctx` is an Arc handle, cheap to clone, and sidesteps borrowing
-        // `root` while these methods take `&mut self`.
+        // Drawn last so it overlays the rest. `ctx` is an Arc handle, cheap to
+        // clone, and sidesteps borrowing `root` while this takes `&mut self`.
         let ctx = root.ctx().clone();
-        self.show_ffmpeg_dialog(&ctx);
-        self.show_ffmpeg_window(&ctx);
         self.show_toast(&ctx);
 
         // Keep animating while playing.

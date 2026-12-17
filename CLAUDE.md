@@ -2,7 +2,7 @@
 
 Native side-by-side video **comparison** tool: open up to two videos, play them
 synchronized on a master clock with per-source time offsets, and compare frame-accurately.
-Built in Rust on **egui + wgpu** (via `eframe`).
+Built in Rust on **egui + wgpu** (via `eframe`). Open source, **GPL-3.0-or-later**.
 
 ## Workspace layout
 
@@ -13,7 +13,7 @@ Cargo workspace (`edition = 2021`, no pinned toolchain). Crates, in dependency o
   unit-tested; keep it that way (no third-party crates here).
 - **`crates/vicomp-decode`** — Frame decoding and metadata probing, behind two traits:
   - `Decoder` — produces CPU-side `Frame`s. Backend: `FfmpegCliDecoder` pipes raw
-    frames from a **user-supplied** `ffmpeg` (no bundled FFmpeg, for licensing), in a
+    frames from the **bundled** `ffmpeg` CLI (a subprocess, not linked libav*), in a
     `PipeFormat` chosen per source from the prober's metadata — the pixel format
     (8/10/12-bit × 4:2:0/4:2:2/4:4:4, or native RGB) *plus* the colour range and
     matrix, bundled so they can't drift apart. Each source decodes on its own
@@ -60,10 +60,12 @@ The decode integration test needs real inputs and **skips (passes) when unset**:
 VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture
 ```
 
-External tools: `ffmpeg` (decode) is **user-supplied**, resolved at startup (managed
-copy → `PATH` → well-known dirs), never bundled. `mediainfo` (metadata) **is bundled**
-with the app (next to the executable in a release; `app/vicomp/vendor/mediainfo/` in
-dev builds), falling back to `PATH` only if the bundled copy is missing. There is no
+External tools: `ffmpeg` (video + audio decode) and `mediainfo` (metadata) are both
+**bundled** with the app and resolved the same way, by `locate_bundled` in
+`vicomp-decode`: next to the executable in a release, `app/vicomp/vendor/<tool>/<platform>/`
+in debug builds (binaries gitignored; see each folder's README), falling back to `PATH`
+only if the bundled copy is missing. A missing ffmpeg just toasts on open — there is no
+install dialog or user-managed copy any more. There is no
 ffmpeg-based *`Prober`*, though the decoder's own geometry probe does backfill
 decode-critical fields when MediaInfo can't supply them — see the two-probes note
 above.
@@ -82,8 +84,15 @@ above.
 ## Conventions & settled decisions
 
 - **`vicomp-core` has zero third-party dependencies.** Don't add any.
-- **No bundled/linked FFmpeg** — Vicomp executes the user's own `ffmpeg`. This is the
-  core licensing posture; don't introduce an FFmpeg dependency.
+- **Licensing:** Vicomp is GPL-3.0-or-later (it was once planned as a commercial
+  product that kept FFmpeg out at all costs; that posture is gone). ffmpeg ships as a
+  bundled *separate executable*. Distributing it means shipping its license and making
+  that build's source available. `deny.toml` gates Rust deps on GPLv3 compatibility
+  (no GPLv2-only).
+- ffmpeg is a **subprocess, not linked libav***. Linking in-process (better seeking,
+  no pipe) is a possible future change, now that licensing allows it, but it's a
+  decoder rewrite plus a native build setup on both platforms — raise it as its own
+  decision, don't slip it in.
 - Rendering pipeline (source-adaptive pixel format over the pipe → shader YUV→RGB
   → custom wgpu compositor) and the MediaInfo-CLI metadata backend are **settled**
   — don't reopen without cause. The pipe format is deliberately *not* fixed to one

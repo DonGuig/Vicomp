@@ -1,8 +1,8 @@
-//! Decode via a **user-supplied** `ffmpeg` binary by piping raw frames (in a
+//! Decode via the `ffmpeg` binary bundled with the app by piping raw frames (in a
 //! [`PipeFormat`] chosen by the caller — see [`FfmpegCliDecoder::open`]) from its
-//! stdout. This backend links no FFmpeg code and ships no FFmpeg binary —
-//! it just executes whatever `ffmpeg` the user has installed, which is the core
-//! of Vicomp's licensing posture. Opening a stream first parses `ffmpeg -i`'s
+//! stdout. A subprocess rather than linked libav*: it keeps the native build free
+//! of FFmpeg's headers and libraries on both platforms, and the per-source decode
+//! thread already hides the pipe's cost. Opening a stream first parses `ffmpeg -i`'s
 //! diagnostics (below) to learn the frame geometry needed to size the raw pipe;
 //! this is unrelated to [`crate::probe`], which uses MediaInfo for the metadata
 //! shown in the UI *and* for the colour characteristics in `PipeFormat` (the
@@ -24,69 +24,22 @@ use crate::{DecodeError, Frame, PipeFormat};
 /// (respawn) instead, since decoding-and-discarding that many frames is slower.
 const FORWARD_SEEK_THRESHOLD: i64 = 48;
 
-/// Location of the user's `ffmpeg` executable — the only external tool Vicomp
-/// requires (decoding and probing both go through it).
+/// Location of the `ffmpeg` executable that decodes video (here) and audio
+/// (`vicomp-audio`).
 #[derive(Debug, Clone)]
 pub struct FfmpegTools {
     pub ffmpeg: PathBuf,
 }
 
 impl FfmpegTools {
-    /// Find `ffmpeg` on `PATH`.
+    /// Find `ffmpeg`: the bundled copy, else `PATH` (see [`crate::locate_bundled`]).
     pub fn locate() -> Option<Self> {
-        Some(Self { ffmpeg: crate::which("ffmpeg")? })
+        Some(Self { ffmpeg: crate::locate_bundled("ffmpeg")? })
     }
 
-    /// Use an explicit `ffmpeg` path (e.g. one the user set in preferences).
+    /// Use an explicit `ffmpeg` path.
     pub fn from_ffmpeg(ffmpeg: impl Into<PathBuf>) -> Self {
         Self { ffmpeg: ffmpeg.into() }
-    }
-
-    /// Run `<ffmpeg> -version` and report what it says. Doubles as a liveness
-    /// check: a binary that isn't a working ffmpeg fails to launch or prints
-    /// nothing parseable, so `None` means "don't trust this path". The app uses
-    /// this both to show the active version and to validate a freshly-imported
-    /// binary before adopting it.
-    pub fn version(&self) -> Option<FfmpegVersion> {
-        let output = Command::new(&self.ffmpeg)
-            .arg("-version")
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).into_owned();
-        FfmpegVersion::parse(raw)
-    }
-}
-
-/// What `ffmpeg -version` reported: `short` is the bare version token for compact
-/// display (status bar), `raw` is the full multi-line output (build configuration
-/// and library versions) shown verbatim in the ffmpeg manager window.
-#[derive(Debug, Clone)]
-pub struct FfmpegVersion {
-    pub short: String,
-    pub raw: String,
-}
-
-impl FfmpegVersion {
-    /// Parse `ffmpeg -version` stdout. The first line looks like
-    /// `ffmpeg version 6.1.1 Copyright (c) ...` (or `n6.1.1-...`, or a git-date
-    /// build string); `short` is the third whitespace token with any leading `n`
-    /// trimmed. Returns `None` if the output doesn't look like ffmpeg at all.
-    fn parse(raw: String) -> Option<Self> {
-        let first = raw.lines().next()?;
-        if !first.starts_with("ffmpeg version") {
-            return None;
-        }
-        let short = first
-            .split_whitespace()
-            .nth(2)
-            .unwrap_or("unknown")
-            .trim_start_matches('n')
-            .to_string();
-        Some(Self { short, raw })
     }
 }
 
@@ -364,23 +317,6 @@ mod tests {
     fn parse_hms_seconds() {
         assert!((parse_hms("00:00:04.00") - 4.0).abs() < 1e-9);
         assert!((parse_hms("01:02:03.5") - 3723.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn ffmpeg_version_parses_short_token() {
-        let raw = "ffmpeg version 6.1.1 Copyright (c) 2000-2023 the FFmpeg developers\n\
-                   built with Apple clang version 15.0.0\n"
-            .to_string();
-        let v = FfmpegVersion::parse(raw.clone()).expect("should parse");
-        assert_eq!(v.short, "6.1.1");
-        assert_eq!(v.raw, raw); // full output is preserved verbatim for the manager window
-
-        // A git/date build string prefixed with `n` still yields a clean token.
-        let v = FfmpegVersion::parse("ffmpeg version n7.0-latest tarball\n".into()).unwrap();
-        assert_eq!(v.short, "7.0-latest");
-
-        // Not ffmpeg → rejected (this is also how a bogus import is caught).
-        assert!(FfmpegVersion::parse("some other tool v1.2\n".into()).is_none());
     }
 
     #[test]

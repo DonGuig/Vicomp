@@ -19,7 +19,6 @@ vicomp-render.workspace = true
 vicomp-audio.workspace = true
 eframe = { version = "0.35.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
 rfd = "0.17.2"
-dirs = "6.0.0"
 # eframe / egui / egui-wgpu / rfd added during the render-slice step via `cargo add`.
 
 [target.'cfg(target_os = "windows")'.dependencies]

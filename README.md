@@ -4,8 +4,8 @@ Native side-by-side video **comparison** tool: open up to two videos, play them
 synchronized on a master clock with per-source time offsets, and compare
 frame-accurately — built in Rust with egui + wgpu.
 
-> Proprietary / commercial. No bundled FFmpeg (licensing) — Vicomp resolves the
-> user's own `ffmpeg` at startup. MediaInfo is bundled for metadata.
+> Open source under GPL-3.0-or-later (see `LICENSE`). Ships with `ffmpeg`
+> (decode) and `mediainfo` (metadata) as bundled command-line tools.
 
 ## Workspace layout
 
@@ -24,15 +24,15 @@ cargo build                  # build everything
 cargo test                   # run all unit + integration tests
 cargo clippy                 # lint (keep it warning-clean for new code)
 cargo run                    # launch the app (default-run = vicomp)
-cargo deny check licenses    # commercial license gate (needs: cargo install cargo-deny)
+cargo deny check licenses    # GPL-compatibility gate (needs: cargo install cargo-deny)
 ```
 
-The app needs an `ffmpeg` binary to open real media — the user supplies it;
-Vicomp resolves a managed copy, then `PATH`, then well-known install dirs, and
-shows an install dialog if none is found. Without ffmpeg, use the
-**Test pattern** button to exercise the pipeline. Metadata (dimensions, fps,
-codec, colour, timecode) is read by a bundled `mediainfo` binary — there's no
-ffmpeg fallback for probing.
+Both external tools are bundled rather than installed: a release ships them
+next to the executable, and a debug build reads them from
+`app/vicomp/vendor/{ffmpeg,mediainfo}/<platform>/` (download instructions in
+each folder's README), falling back to `PATH` when absent. `ffmpeg` decodes
+video and audio; `mediainfo` reads the metadata (dimensions, fps, codec,
+colour, timecode). There is no ffmpeg fallback for probing.
 
 ## Status
 

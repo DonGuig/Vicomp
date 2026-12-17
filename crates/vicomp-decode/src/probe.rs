@@ -3,10 +3,10 @@
 //! Reading a file's metadata (dimensions, fps, codec, colour, timecode…) does not
 //! require the machinery that *decodes* its frames, so it gets its own abstraction.
 //! [`MediaInfoProber`] is the only backend: it shells out to a `mediainfo` binary
-//! (bundled with the app) and parses its JSON. MediaInfo is permissively licensed
-//! (so we can ship it), needs no decode, and covers broad/pro formats (MXF,
-//! ProRes-in-MOV) plus full colour characteristics — there's no fallback tier to
-//! maintain since the bundled binary is expected to always be present.
+//! (bundled with the app) and parses its JSON. MediaInfo needs no decode, and
+//! covers broad/pro formats (MXF, ProRes-in-MOV) plus full colour characteristics —
+//! there's no fallback tier to maintain since the bundled binary is expected to
+//! always be present.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,54 +36,15 @@ pub struct MediaInfoProber {
     pub bin: PathBuf,
 }
 
-/// Binary name for the bundled copy, per platform (Windows keeps the `.exe`
-/// extension; the vendor folder and a packaged build both use this name).
-#[cfg(windows)]
-const BUNDLED_NAME: &str = "mediainfo.exe";
-#[cfg(not(windows))]
-const BUNDLED_NAME: &str = "mediainfo";
-
 impl MediaInfoProber {
-    /// Find `mediainfo`, preferring the copy bundled with the app over one on
-    /// `PATH`: first next to the running executable (where a packaged build
-    /// places it), then — debug builds only — the `vendor/` folder in this
-    /// repo, so `cargo run` picks it up without any packaging step.
+    /// Find `mediainfo`: the bundled copy, else `PATH` (see [`crate::locate_bundled`]).
     pub fn locate() -> Option<Self> {
-        if let Some(bin) = Self::bundled_next_to_exe() {
-            return Some(Self { bin });
-        }
-        if let Some(bin) = Self::bundled_in_vendor_dir() {
-            return Some(Self { bin });
-        }
-        Some(Self { bin: crate::which("mediainfo")? })
+        Some(Self { bin: crate::locate_bundled("mediainfo")? })
     }
 
     /// Use an explicit `mediainfo` path (e.g. the copy bundled in the app package).
     pub fn from_path(bin: impl Into<PathBuf>) -> Self {
         Self { bin: bin.into() }
-    }
-
-    fn bundled_next_to_exe() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        let candidate = exe.parent()?.join(BUNDLED_NAME);
-        candidate.is_file().then_some(candidate)
-    }
-
-    #[cfg(debug_assertions)]
-    fn bundled_in_vendor_dir() -> Option<PathBuf> {
-        let platform_dir = if cfg!(windows) { "windows" } else { "macos" };
-        // CARGO_MANIFEST_DIR is .../crates/vicomp-decode; the vendor folder lives
-        // under app/vicomp at the workspace root, two levels up.
-        let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../app/vicomp/vendor/mediainfo")
-            .join(platform_dir)
-            .join(BUNDLED_NAME);
-        candidate.is_file().then_some(candidate)
-    }
-
-    #[cfg(not(debug_assertions))]
-    fn bundled_in_vendor_dir() -> Option<PathBuf> {
-        None
     }
 }
 
