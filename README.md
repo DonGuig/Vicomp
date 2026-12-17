@@ -27,12 +27,41 @@ cargo run                    # launch the app (default-run = vicomp)
 cargo deny check licenses    # GPL-compatibility gate (needs: cargo install cargo-deny)
 ```
 
-Both external tools are bundled rather than installed: a release ships them
+Both external tools are bundled rather than installed: a package ships them
 next to the executable, and a debug build reads them from
-`app/vicomp/vendor/{ffmpeg,mediainfo}/<platform>/` (download instructions in
-each folder's README), falling back to `PATH` when absent. `ffmpeg` decodes
+`app/vicomp/vendor/{ffmpeg,mediainfo}/<tool>-<target-triple>` (download
+instructions in each folder's README), falling back to `PATH` when absent. `ffmpeg` decodes
 video and audio; `mediainfo` reads the metadata (dimensions, fps, codec,
 colour, timecode). There is no ffmpeg fallback for probing.
+
+## Package
+
+Packages are built with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)
+(`cargo install cargo-packager --locked`), configured under
+`[package.metadata.packager]` in `app/vicomp/Cargo.toml`, one per
+architecture. Put the target's `ffmpeg` and `mediainfo` in `app/vicomp/vendor/`
+first (see the READMEs there). cargo-packager doesn't build the binary, so build
+it first with the same `--target`:
+
+```sh
+# macOS: a .dmg holding Vicomp.app, ffmpeg + mediainfo in Contents/MacOS/
+T=aarch64-apple-darwin        # or x86_64-apple-darwin
+cargo build --release -p vicomp --target $T
+CI=true cargo packager -p vicomp --release --target $T -f dmg
+
+# Windows (on Windows): an NSIS installer, ffmpeg.exe + mediainfo.exe beside vicomp.exe
+cargo build --release -p vicomp --target x86_64-pc-windows-msvc
+cargo packager -p vicomp --release --target x86_64-pc-windows-msvc -f nsis
+```
+
+Output lands in `target/<triple>/release/`. `CI=true` skips create-dmg's
+AppleScript pass that arranges the DMG's Finder window, which macOS blocks
+unless the terminal has Automation permission for Finder. Without it the DMG
+works the same, just without the arranged icon layout.
+
+Packages are **unsigned** for now: macOS users have to allow the app once in
+System Settings → Privacy & Security, and Windows shows a SmartScreen
+"unknown publisher" prompt.
 
 ## Status
 

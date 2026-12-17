@@ -15,8 +15,6 @@
 .vscode/
 
 # Bundled third-party binaries (downloaded manually, not committed — see
-# app/vicomp/vendor/{ffmpeg,mediainfo}/README.md)
-/app/vicomp/vendor/ffmpeg/macos/*
-/app/vicomp/vendor/ffmpeg/windows/*
-/app/vicomp/vendor/mediainfo/macos/*
-/app/vicomp/vendor/mediainfo/windows/*
+# app/vicomp/vendor/{ffmpeg,mediainfo}/README.md). Everything but the READMEs.
+/app/vicomp/vendor/*/*
+!/app/vicomp/vendor/*/README.md

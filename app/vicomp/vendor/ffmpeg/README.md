@@ -1,24 +1,25 @@
 # Bundled `ffmpeg`
 
-Drop a **static** build of the ffmpeg CLI here. Vicomp runs it as a subprocess
-for both video (`crates/vicomp-decode/src/ffmpeg_cli.rs`) and audio
-(`crates/vicomp-audio`); it doesn't link against libav*. A release places the
-same binary next to the Vicomp executable (`Contents/MacOS/` in the `.app`,
-beside `vicomp.exe` on Windows).
+Vicomp runs the ffmpeg CLI as a subprocess for both video
+(`crates/vicomp-decode/src/ffmpeg_cli.rs`) and audio (`crates/vicomp-audio`); it
+doesn't link against libav*. `cargo packager` copies the binary for the target
+being packaged into the app (`Contents/MacOS/` in the `.app`, beside
+`vicomp.exe` on Windows), and debug builds run it straight from this folder.
 
-- `macos/ffmpeg`: a static macOS build for the architecture you're building
-  for, e.g. from [osxexperts.net](https://osxexperts.net/) or
-  [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/). Rename it to drop
-  any version suffix.
-- `windows/ffmpeg.exe`: `bin\ffmpeg.exe` from a win64 release build, e.g.
-  [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) or
-  [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases).
+One **static** build per target, named with its target triple:
+
+| File | What to download |
+|------|------------------|
+| `ffmpeg-aarch64-apple-darwin` | Apple Silicon build, e.g. [osxexperts.net](https://osxexperts.net/) or [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) |
+| `ffmpeg-x86_64-apple-darwin` | Intel build, same sources |
+| `ffmpeg-x86_64-pc-windows-msvc.exe` | `bin\ffmpeg.exe` from a win64 release build, e.g. [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) or [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) |
 
 It must be a *static* build: a Homebrew or other shared-library ffmpeg won't
-run once copied away from its libraries.
+run once copied away from its libraries. On macOS, `chmod +x` the file and
+clear the download quarantine (`xattr -d com.apple.quarantine <file>`).
 
-Not committed to git. Without it, a debug build falls back to the `ffmpeg` on
-`PATH`.
+Not committed to git. Without the file for the current target, a debug build
+falls back to the `ffmpeg` on `PATH`, and `cargo packager` fails.
 
 ## Licensing, when shipping a release
 

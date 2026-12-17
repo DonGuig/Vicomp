@@ -62,9 +62,18 @@ VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_dec
 
 External tools: `ffmpeg` (video + audio decode) and `mediainfo` (metadata) are both
 **bundled** with the app and resolved the same way, by `locate_bundled` in
-`vicomp-decode`: next to the executable in a release, `app/vicomp/vendor/<tool>/<platform>/`
-in debug builds (binaries gitignored; see each folder's README), falling back to `PATH`
-only if the bundled copy is missing. A missing ffmpeg just toasts on open — there is no
+`vicomp-decode`: next to the executable in a package, then (debug builds only)
+`app/vicomp/vendor/<tool>/<tool>-<target-triple>[.exe]`, then `PATH`. The triple
+suffix is what cargo-packager's `external-binaries` requires, and `vicomp-decode`'s
+`build.rs` exports the compile target so dev builds read the same files. Vendor
+binaries are gitignored; see each folder's README.
+
+Packaging: **cargo-packager**, config in `app/vicomp/Cargo.toml`
+(`[package.metadata.packager]`). One package per architecture (no universal
+binaries): `.dmg` on macOS, NSIS installer on Windows. Unsigned for now. It doesn't
+build the binary itself (its hook can't see `--target`), so `cargo build --target`
+first; commands are in the README. The GPL `LICENSE` ships as a plain resource, not
+as `license-file`, which would make it a click-through agreement. A missing ffmpeg just toasts on open — there is no
 install dialog or user-managed copy any more. There is no
 ffmpeg-based *`Prober`*, though the decoder's own geometry probe does backfill
 decode-critical fields when MediaInfo can't supply them — see the two-probes note
