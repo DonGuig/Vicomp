@@ -279,6 +279,30 @@ fn paint_ffmpeg_icon(painter: &egui::Painter, rect: egui::Rect, resolved: bool) 
     }
 }
 
+/// Corner brackets for the toolbar's full-screen button: four L-shaped elbows,
+/// pointing outwards to enter and inwards to leave. The pair is the one pictogram
+/// for this that needs no label, and painting it by hand keeps it in step with the
+/// other toolbar glyphs instead of pulling in an icon font for a single symbol.
+fn paint_fullscreen_icon(painter: &egui::Painter, rect: egui::Rect, fullscreen: bool) {
+    let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 13.0));
+    let stroke = egui::Stroke::new(1.4, egui::Color32::from_gray(230));
+    // Arms run along the icon's edges when entering; when leaving, each elbow is
+    // pulled in by `inset` and its arms point back out at the edge it came from.
+    let arm = 4.0;
+    let inset = if fullscreen { 3.0 } else { 0.0 };
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        // The elbow itself: the icon's corner, moved toward the centre when leaving.
+        let vx = icon.center().x + sx * (icon.width() / 2.0 - inset);
+        let vy = icon.center().y + sy * (icon.height() / 2.0 - inset);
+        let vertex = egui::pos2(vx, vy);
+        // Entering, the arms run inwards from the corner; leaving, outwards from the
+        // pulled-in elbow — which is what flips the whole glyph's meaning.
+        let dir = if fullscreen { 1.0 } else { -1.0 };
+        painter.line_segment([vertex, egui::pos2(vx + sx * dir * arm, vy)], stroke);
+        painter.line_segment([vertex, egui::pos2(vx, vy + sy * dir * arm)], stroke);
+    }
+}
+
 /// Playback speeds offered by the toolbar's speed menu. A fixed list rather than a
 /// free slider: comparisons are run at a handful of familiar rates, and exact
 /// values are easier to land on and to read back.
@@ -374,6 +398,83 @@ fn parse_timecode(text: &str) -> Option<f64> {
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-macos-1024.png");
 #[cfg(not(target_os = "macos"))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-1024.png");
+
+/// The macOS menu bar. macOS expects an app to have one, and "where is full screen?"
+/// is a question users take to the menu before the toolbar. Windows gets the toolbar
+/// button and Ctrl+F only — a menu strip there would be a new surface over the video
+/// for the sake of a single command.
+#[cfg(target_os = "macos")]
+mod macos_menu {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use eframe::egui;
+    use muda::accelerator::{Accelerator, Code, Modifiers};
+    use muda::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    /// Held by the app for the whole run: dropping the [`Menu`] would take the menu
+    /// bar down with it, and the item is kept so its wording can follow the window.
+    pub struct AppMenu {
+        _menu: Menu,
+        fullscreen: MenuItem,
+    }
+
+    impl AppMenu {
+        /// Word the item for what it will *do* next, the way every other macOS app
+        /// does. Driven from the window's real state, so entering full screen by any
+        /// other route (the green button, ⌃⌘F) still leaves the menu telling the truth.
+        pub fn set_fullscreen(&self, fullscreen: bool) {
+            self.fullscreen
+                .set_text(if fullscreen { "Exit Full Screen" } else { "Enter Full Screen" });
+        }
+    }
+
+    /// Build and install the menu bar, routing its one actionable item into
+    /// `requested`. Returns `None` if AppKit refuses any part of it — a missing menu
+    /// is a degraded app, not a dead one, since the toolbar button does the same job.
+    ///
+    /// The standard application menu is rebuilt here because installing our own menu
+    /// bar *replaces* whatever was there: without these items ⌘Q, Hide and About
+    /// would simply vanish.
+    pub fn install(ctx: &egui::Context, requested: Arc<AtomicBool>) -> Option<AppMenu> {
+        // ⌘F rather than macOS's own ⌃⌘F: Vicomp is a viewing tool with no "find",
+        // so the shorter chord is free and is what the app's users reach for.
+        let accel = Accelerator::new(Modifiers::META, Code::KeyF);
+        let fullscreen = MenuItem::new("Enter Full Screen", true, Some(accel));
+        let app_menu = Submenu::with_items(
+            "Vicomp",
+            true,
+            &[
+                &PredefinedMenuItem::about(Some("About Vicomp"), None) as &dyn IsMenuItem,
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::services(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(None),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::show_all(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(None),
+            ],
+        )
+        .ok()?;
+        let view_menu = Submenu::with_items("View", true, &[&fullscreen as &dyn IsMenuItem]).ok()?;
+        let menu = Menu::with_items(&[&app_menu as &dyn IsMenuItem, &view_menu]).ok()?;
+        menu.init_for_nsapp();
+
+        // A menu click travels AppKit's own path and never reaches the window, so
+        // nothing would otherwise wake the UI: the flag would sit set until some
+        // unrelated event happened to drive a frame. Hence the explicit repaint.
+        let id = fullscreen.id().clone();
+        let ctx = ctx.clone();
+        muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
+            if event.id == id {
+                requested.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        }));
+        Some(AppMenu { _menu: menu, fullscreen })
+    }
+}
 
 fn main() -> eframe::Result {
     let wgpu_options = eframe::WgpuConfiguration {
@@ -558,6 +659,32 @@ struct App {
     loupe: Loupe,
     /// Whether the toolbar's loupe-magnification dropdown is open.
     loupe_menu_open: bool,
+    /// When the pointer last moved. In full screen the toolbar rides on this: it
+    /// shows itself on movement and hides again once this goes stale, so a still
+    /// mouse means nothing but picture.
+    pointer_stirred_at: std::time::Instant,
+    /// Last pointer position seen, purely to notice that it changed.
+    last_pointer: Option<egui::Pos2>,
+    /// Set when the ffmpeg manager was asked for from full screen: the deadline at
+    /// which the window may actually be created, once macOS has finished collapsing
+    /// the full-screen Space. `None` the rest of the time.
+    ffmpeg_window_after: Option<std::time::Instant>,
+    /// Where the full-screen toolbar overlay was drawn last frame, so hovering it
+    /// keeps it up — reaching for a button must not make the button leave.
+    /// `Rect::NOTHING` whenever the overlay isn't on screen.
+    toolbar_overlay_rect: egui::Rect,
+    /// Set by the macOS menu item's handler, on AppKit's thread, and consumed on the
+    /// next frame. An `AtomicBool` rather than a channel because there is exactly one
+    /// actionable item in the menu, and "it was picked" is all it has to say.
+    #[cfg(target_os = "macos")]
+    fullscreen_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The macOS menu bar, kept alive for the run. `None` if AppKit refused it.
+    #[cfg(target_os = "macos")]
+    menu: Option<macos_menu::AppMenu>,
+    /// Last full-screen state pushed into the menu item's wording, so it is only
+    /// rewritten when it actually changes rather than every frame.
+    #[cfg(target_os = "macos")]
+    menu_fullscreen: bool,
     /// Audio output, slaved to the clock. `None` if no output device was available
     /// at startup — the app then just runs silently.
     audio: Option<AudioEngine>,
@@ -594,6 +721,10 @@ impl App {
 
         let ffmpeg = resolve_ffmpeg();
         let prober = default_prober();
+        #[cfg(target_os = "macos")]
+        let fullscreen_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        let menu = macos_menu::install(&cc.egui_ctx, fullscreen_requested.clone());
 
         Self {
             egui_ctx: cc.egui_ctx.clone(),
@@ -616,6 +747,16 @@ impl App {
             view_mode_menu_open: false,
             loupe: Loupe::default(),
             loupe_menu_open: false,
+            pointer_stirred_at: std::time::Instant::now(),
+            last_pointer: None,
+            ffmpeg_window_after: None,
+            toolbar_overlay_rect: egui::Rect::NOTHING,
+            #[cfg(target_os = "macos")]
+            fullscreen_requested,
+            #[cfg(target_os = "macos")]
+            menu,
+            #[cfg(target_os = "macos")]
+            menu_fullscreen: false,
             audio: AudioEngine::new(),
             audio_active_slot: None,
             vol_active: [false, false],
@@ -1201,6 +1342,490 @@ impl App {
         // silent and position-frozen; it re-locks when the timeline crosses back in.
         self.audio.as_mut().unwrap().update(active, expected, playing_1x && in_bounds, gain);
     }
+    /// The toolbar: view-mode button, two centered rows (transport, seek/timecode),
+    /// and the loupe/full-screen/ffmpeg cluster on the right. Drawn into whatever
+    /// `ui` it is handed — a top panel in a window, a floating overlay in full
+    /// screen — so the two placements can never drift apart.
+    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
+        // Both toolbar rows (transport controls, seek/timecode) are scaled up
+        // 25% from egui's defaults, purely via this panel's local style — the
+        // rest of the app (video overlays, popups) is untouched. Row
+        // height and font sizes drive layout below, so scaling them here is
+        // enough to grow both rows and everything sized off them together.
+        const TOOLBAR_SCALE: f32 = 1.1;
+        // The transport and seek rows are centered on *this* rect, i.e. the
+        // window, rather than on the space left over beside the view-mode and
+        // loupe buttons — otherwise every control added to the left edge shoves
+        // them further right. Captured before the nested layouts, where
+        // `max_rect` would only report the inner column's width.
+        let toolbar_rect = ui.max_rect();
+        let style = ui.style_mut();
+        for font_id in style.text_styles.values_mut() {
+            font_id.size *= TOOLBAR_SCALE;
+        }
+        style.spacing.interact_size *= TOOLBAR_SCALE;
+        style.spacing.button_padding *= TOOLBAR_SCALE;
+        style.spacing.item_spacing *= TOOLBAR_SCALE;
+
+        let view_btn_width = 40.0 * TOOLBAR_SCALE;
+        let row_h = ui.spacing().interact_size.y;
+        let total_h = row_h * 2.0 + ui.spacing().item_spacing.y;
+
+        ui.horizontal(|ui| {
+            // View-mode button: left column, spanning the full height of the
+            // two rows to its right (both the transport row and the seek row).
+            let mode_label = VIEW_MODES
+                .iter()
+                .find(|(mode, _)| *mode == self.view_mode)
+                .map(|(_, label)| *label)
+                .unwrap_or_default();
+            let btn_resp = ui
+                .add_sized(
+                    [view_btn_width, total_h],
+                    egui::Button::new("")
+                        .fill(egui::Color32::from_black_alpha(130))
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(4.0),
+                )
+                // Reports the mode currently in effect, not just what the button
+                // does — the hand-painted icon is the only other clue, and the
+                // two modes' glyphs are easy to confuse at toolbar size.
+                .on_hover_text(format!("View mode: {mode_label}"));
+            paint_view_mode_icon(ui.painter(), btn_resp.rect, self.view_mode);
+            if btn_resp.hovered() {
+                ui.painter().rect_stroke(
+                    btn_resp.rect,
+                    4.0,
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if btn_resp.clicked() {
+                self.view_mode_menu_open ^= true;
+            }
+            if self.view_mode_menu_open {
+                // A real `Area` (not a hand-painted overlay like the gear
+                // popup) is required here: the gear popup lives inside the
+                // last-drawn `CentralPanel`, so it's naturally on top, but
+                // this menu is anchored from the *first*-drawn top panel —
+                // without a dedicated foreground layer, the central panel's
+                // video content would paint over it.
+                let area_resp = egui::Area::new(egui::Id::new("view_mode_menu"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(btn_resp.rect.left_bottom() + egui::vec2(0.0, 4.0))
+                    .show(ui.ctx(), |ui| {
+                        let menu_row_h = 24.0;
+                        let menu_size = egui::vec2(140.0, menu_row_h * VIEW_MODES.len() as f32);
+                        let (menu_rect, _) = ui.allocate_exact_size(menu_size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(menu_rect, 4.0, egui::Color32::from_black_alpha(230));
+                        ui.painter().rect_stroke(
+                            menu_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                            egui::StrokeKind::Inside,
+                        );
+                        for (i, (mode, label)) in VIEW_MODES.iter().enumerate() {
+                            let row_rect = egui::Rect::from_min_size(
+                                menu_rect.left_top() + egui::vec2(0.0, i as f32 * menu_row_h),
+                                egui::vec2(menu_rect.width(), menu_row_h),
+                            );
+                            let resp =
+                                ui.interact(row_rect, ui.id().with(("view_mode_row", i)), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(row_rect, 0.0, egui::Color32::from_gray(55));
+                            }
+                            let icon_rect = egui::Rect::from_min_size(
+                                row_rect.left_top() + egui::vec2(8.0, (menu_row_h - 14.0) / 2.0),
+                                egui::vec2(26.0, 14.0),
+                            );
+                            paint_view_mode_icon(ui.painter(), icon_rect, *mode);
+                            ui.painter().text(
+                                row_rect.left_center() + egui::vec2(42.0, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                *label,
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                egui::Color32::from_gray(230),
+                            );
+                            if resp.clicked() {
+                                self.view_mode = *mode;
+                                self.view_mode_menu_open = false;
+                            }
+                        }
+                    });
+                // Unlike the gear button's settings popup (which only ever
+                // closes via its own toggle), this dropdown also folds back
+                // in on a click anywhere else — the button and the menu
+                // itself are exempted so opening/selecting don't immediately
+                // re-close it on the same click.
+                let clicked_outside = ui.input(|i| i.pointer.any_click())
+                    && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+                        !btn_resp.rect.contains(pos) && !area_resp.response.rect.contains(pos)
+                    });
+                if clicked_outside {
+                    self.view_mode_menu_open = false;
+                }
+            }
+
+            // Loupe toggle + magnification dropdown, mirroring the view-mode
+            // control immediately to its left (same button chrome, same
+            // `Area`-on-Foreground reasoning, same click-outside-to-close).
+            // A split button: the magnifier toggles the loupe, and a narrow
+            // arrow strip beside it opens the magnification menu. Both are
+            // ordinary left-clicks — the dropdown needs a visible affordance
+            // rather than hiding on a right-click nobody would guess at. One
+            // rect is allocated and divided by hand so the two halves sit flush
+            // against each other, which `item_spacing` would otherwise prevent.
+            const LOUPE_ARROW_W: f32 = 14.0;
+            let (loupe_whole, _) = ui.allocate_exact_size(
+                egui::vec2(view_btn_width + LOUPE_ARROW_W, total_h),
+                egui::Sense::hover(),
+            );
+            let icon_rect =
+                egui::Rect::from_min_size(loupe_whole.min, egui::vec2(view_btn_width, total_h));
+            let arrow_rect = egui::Rect::from_min_size(
+                loupe_whole.min + egui::vec2(view_btn_width, 0.0),
+                egui::vec2(LOUPE_ARROW_W, total_h),
+            );
+            let loupe_toggle = ui
+                .interact(icon_rect, ui.id().with("loupe_toggle"), egui::Sense::click())
+                // Names the shortcut, which is otherwise undiscoverable — the
+                // toolbar is the only place the loupe advertises itself.
+                .on_hover_text("Loupe (Z)");
+            let loupe_arrow =
+                ui.interact(arrow_rect, ui.id().with("loupe_arrow"), egui::Sense::click());
+
+            ui.painter().rect_filled(loupe_whole, 4.0, egui::Color32::from_black_alpha(130));
+            paint_loupe_icon(ui.painter(), icon_rect, self.loupe.enabled);
+            // Hairline between the two halves, so the arrow reads as its own
+            // target rather than decoration on the toggle.
+            ui.painter().line_segment(
+                [
+                    egui::pos2(arrow_rect.left(), arrow_rect.top() + 4.0),
+                    egui::pos2(arrow_rect.left(), arrow_rect.bottom() - 4.0),
+                ],
+                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+            );
+            paint_dropdown_arrow(ui.painter(), arrow_rect, self.loupe_menu_open);
+            // Highlight only the half under the pointer, so it is obvious which
+            // of the two actions a click will hit.
+            for (r, hovered) in [(icon_rect, loupe_toggle.hovered()), (arrow_rect, loupe_arrow.hovered())] {
+                if hovered {
+                    ui.painter().rect_stroke(
+                        r,
+                        4.0,
+                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            if loupe_toggle.clicked() {
+                self.loupe.enabled ^= true;
+                self.loupe_menu_open = false;
+            }
+            if loupe_arrow.clicked() {
+                self.loupe_menu_open ^= true;
+            }
+            if self.loupe_menu_open {
+                let nearest = self.loupe.nearest_preset();
+                let area_resp = egui::Area::new(egui::Id::new("loupe_menu"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(loupe_whole.left_bottom() + egui::vec2(0.0, 4.0))
+                    .show(ui.ctx(), |ui| {
+                        let menu_row_h = 24.0;
+                        let menu_size =
+                            egui::vec2(110.0, menu_row_h * Loupe::PRESETS.len() as f32);
+                        let (menu_rect, _) = ui.allocate_exact_size(menu_size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(menu_rect, 4.0, egui::Color32::from_black_alpha(230));
+                        ui.painter().rect_stroke(
+                            menu_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                            egui::StrokeKind::Inside,
+                        );
+                        for (i, zoom) in Loupe::PRESETS.iter().enumerate() {
+                            let row_rect = egui::Rect::from_min_size(
+                                menu_rect.left_top() + egui::vec2(0.0, i as f32 * menu_row_h),
+                                egui::vec2(menu_rect.width(), menu_row_h),
+                            );
+                            let resp =
+                                ui.interact(row_rect, ui.id().with(("loupe_row", i)), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(row_rect, 0.0, egui::Color32::from_gray(55));
+                            }
+                            // Tick the preset the current (possibly wheel-set)
+                            // magnification sits nearest, so the menu reflects
+                            // free zooming rather than only menu selections.
+                            if (*zoom - nearest).abs() < f32::EPSILON {
+                                ui.painter().text(
+                                    row_rect.left_center() + egui::vec2(10.0, 0.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    "\u{2713}",
+                                    egui::TextStyle::Body.resolve(ui.style()),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            ui.painter().text(
+                                row_rect.left_center() + egui::vec2(30.0, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{zoom:.0}\u{00d7}"),
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                egui::Color32::from_gray(230),
+                            );
+                            if resp.clicked() {
+                                self.loupe.set_zoom(*zoom);
+                                // Choosing a magnification implies wanting to see it.
+                                self.loupe.enabled = true;
+                                self.loupe_menu_open = false;
+                            }
+                        }
+                    });
+                let clicked_outside = ui.input(|i| i.pointer.any_click())
+                    && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+                        !loupe_whole.contains(pos) && !area_resp.response.rect.contains(pos)
+                    });
+                if clicked_outside {
+                    self.loupe_menu_open = false;
+                }
+            }
+
+            ui.vertical(|ui| {
+                // Same manual-centering technique as the seek row below: a nested
+                // `ui.horizontal` always starts flush against the left edge, so the
+                // only way to center it is to precompute its total width up front
+                // and prepend a leading `add_space`. That space is measured from
+                // `toolbar_rect`'s centre — the window's — so the row stays put as
+                // buttons are added to the left edge, rather than being pushed
+                // right along with the shrinking leftover column.
+                let btn_font = egui::TextStyle::Button.resolve(ui.style());
+                let btn_pad = ui.spacing().button_padding.x * 2.0;
+                let text_w = |s: &str| {
+                    ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap(s.to_string(), btn_font.clone(), egui::Color32::WHITE).size().x
+                    })
+                };
+                let play_w = text_w("⏸").max(text_w("▶")) + btn_pad;
+                let restart_w = text_w("⏮") + btn_pad;
+                let back_w = text_w("−1f") + btn_pad;
+                let fwd_w = text_w("+1f") + btn_pad;
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
+                let body_w = |s: &str| {
+                    ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap(s.to_string(), body_font.clone(), egui::Color32::WHITE).size().x
+                    })
+                };
+                // Sized for the widest preset label, so the combo box (and with it
+                // this row's centring) doesn't jitter as the speed changes.
+                let speed_w = SPEED_PRESETS
+                    .iter()
+                    .map(|r| body_w(&speed_label(*r)))
+                    .fold(0.0, f32::max)
+                    + ui.spacing().icon_width
+                    + ui.spacing().icon_spacing
+                    + btn_pad;
+                let label_w = body_w("speed");
+                const SEPARATOR_WIDTH: f32 = 6.0 * TOOLBAR_SCALE;
+                let spacing = ui.spacing().item_spacing.x;
+                let content_width = play_w
+                    + restart_w
+                    + back_w
+                    + fwd_w
+                    + SEPARATOR_WIDTH
+                    + speed_w
+                    + label_w
+                    + spacing * 6.0;
+                let pad =
+                    (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+
+                    let playing = self.clock.is_playing();
+                    if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
+                        self.clock.toggle();
+                    }
+                    if ui.button("⏮").clicked() {
+                        self.clock.seek(0.0);
+                    }
+                    let fps = self.reference_fps();
+                    if ui.button("−1f").clicked() {
+                        self.clock.step_frames(-1, fps);
+                    }
+                    if ui.button("+1f").clicked() {
+                        self.clock.step_frames(1, fps);
+                    }
+
+                    ui.separator();
+                    let mut rate = self.clock.rate();
+                    egui::ComboBox::new("playback_speed", "speed")
+                        .width(speed_w)
+                        .selected_text(speed_label(rate))
+                        .show_ui(ui, |ui| {
+                            for preset in SPEED_PRESETS {
+                                ui.selectable_value(&mut rate, preset, speed_label(preset));
+                            }
+                        });
+                    if rate != self.clock.rate() {
+                        self.clock.set_rate(rate);
+                    }
+                });
+
+                let dur = self.clock.duration().max(1e-6);
+                let with_hours = dur >= 3600.0;
+
+                // A nested `ui.horizontal` (which is what `Slider` and this whole row
+                // use) always starts flush against the left edge of its parent — egui
+                // only knows its width *after* laying it out, so wrapping it in
+                // `vertical_centered` can't recenter it. Instead, size everything up
+                // front and center by hand with a leading `add_space`.
+                const SLIDER_WIDTH: f32 = 400.0 * TOOLBAR_SCALE;
+                let time_font = egui::TextStyle::Monospace.resolve(ui.style());
+                // Widest timecode ever shown ("HH:mm:ss.ms"); a touch of padding for
+                // the text edit's own inner margin so digits don't touch the frame.
+                let time_box_width = ui.ctx().fonts_mut(|f| {
+                    f.layout_no_wrap("00:00:00.000".to_string(), time_font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x
+                }) + 10.0;
+                let spacing = ui.spacing().item_spacing.x;
+                let content_width = time_box_width + SLIDER_WIDTH + time_box_width + 2.0 * spacing;
+                let pad =
+                    (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
+
+                let time_edit_id = egui::Id::new("timecode_edit");
+                let editing = ui.memory(|m| m.has_focus(time_edit_id));
+                if !editing {
+                    self.time_edit = format_timecode(self.clock.now(), with_hours);
+                }
+
+                let mut pos = self.clock.now();
+                let mut seek_to = None;
+                let row_height = ui.spacing().interact_size.y;
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+
+                    let edit_resp = ui.add_sized(
+                        [time_box_width, row_height],
+                        egui::TextEdit::singleline(&mut self.time_edit)
+                            .id(time_edit_id)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(t) = parse_timecode(&self.time_edit) {
+                            seek_to = Some(t.clamp(0.0, dur));
+                        }
+                    }
+
+                    ui.spacing_mut().slider_width = SLIDER_WIDTH;
+                    let resp = ui.add(
+                        egui::Slider::new(&mut pos, 0.0..=dur)
+                            .show_value(false)
+                            .handle_shape(egui::style::HandleShape::Circle)
+                            .trailing_fill(true),
+                    );
+                    if resp.changed() {
+                        seek_to = Some(pos);
+                    }
+
+                    ui.add_sized(
+                        [time_box_width, row_height],
+                        egui::Label::new(egui::RichText::new(format_timecode(dur, with_hours)).font(time_font)),
+                    );
+                });
+                if let Some(t) = seek_to {
+                    self.clock.seek(t);
+                }
+            });
+
+            // ffmpeg-manager button: pinned to the far right of the toolbar,
+            // spanning both rows like the view-mode button mirrors it on the
+            // left. Consuming the leftover width in a right-to-left layout keeps
+            // it against the panel edge without disturbing the centered transport.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), total_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    // Read once for both buttons in this cluster: the ffmpeg manager
+                    // has to leave full screen, and the button below toggles it.
+                    let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+
+                    // The film-frame glyph gives no hint that this is where a
+                    // missing ffmpeg gets resolved, so the tooltip says whether
+                    // one is actually resolved — that is the question the button
+                    // exists to answer.
+                    let ffmpeg_tip = match self.ffmpeg.as_ref() {
+                        Some(_) => "FFmpeg manager",
+                        None => "FFmpeg manager — no ffmpeg found",
+                    };
+                    let ffmpeg_btn = ui
+                        .add_sized(
+                            [view_btn_width, total_h],
+                            egui::Button::new("")
+                                .fill(egui::Color32::from_black_alpha(130))
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(4.0),
+                        )
+                        .on_hover_text(ffmpeg_tip);
+                    paint_ffmpeg_icon(ui.painter(), ffmpeg_btn.rect, self.ffmpeg.is_some());
+                    if ffmpeg_btn.hovered() {
+                        ui.painter().rect_stroke(
+                            ffmpeg_btn.rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if ffmpeg_btn.clicked() {
+                        if fullscreen {
+                            // The manager is a window of its own, and a second window
+                            // has nowhere sensible to go over a full-screen Space. So
+                            // leave full screen first — the window itself follows a
+                            // beat later, once the Space is really gone.
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.ffmpeg_window_after = Some(std::time::Instant::now());
+                        } else {
+                            self.ffmpeg_window_open ^= true;
+                        }
+                    }
+
+                    // Full-screen toggle, immediately left of the ffmpeg button: both
+                    // act on the window rather than on playback, so they share the
+                    // right cluster instead of sitting among the transport controls.
+                    // Its state comes from the viewport, not a field, so the icon is
+                    // right no matter how full screen was entered.
+                    let chord = if cfg!(target_os = "macos") { "\u{2318}F" } else { "Ctrl+F" };
+                    let fullscreen_tip = if fullscreen {
+                        format!("Exit full screen ({chord})")
+                    } else {
+                        format!("Full screen ({chord})")
+                    };
+                    let fullscreen_btn = ui
+                        .add_sized(
+                            [view_btn_width, total_h],
+                            egui::Button::new("")
+                                .fill(egui::Color32::from_black_alpha(130))
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(4.0),
+                        )
+                        .on_hover_text(fullscreen_tip);
+                    paint_fullscreen_icon(ui.painter(), fullscreen_btn.rect, fullscreen);
+                    if fullscreen_btn.hovered() {
+                        ui.painter().rect_stroke(
+                            fullscreen_btn.rect,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if fullscreen_btn.clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                    }
+                },
+            );
+        });
+    }
+
 }
 
 impl eframe::App for App {
@@ -1261,439 +1886,111 @@ impl eframe::App for App {
         self.update_frames();
         self.sync_audio();
 
-        egui::Panel::top("toolbar").show(root, |ui| {
-            // Both toolbar rows (transport controls, seek/timecode) are scaled up
-            // 25% from egui's defaults, purely via this panel's local style — the
-            // rest of the app (video overlays, popups) is untouched. Row
-            // height and font sizes drive layout below, so scaling them here is
-            // enough to grow both rows and everything sized off them together.
-            const TOOLBAR_SCALE: f32 = 1.1;
-            // The transport and seek rows are centered on *this* rect, i.e. the
-            // window, rather than on the space left over beside the view-mode and
-            // loupe buttons — otherwise every control added to the left edge shoves
-            // them further right. Captured before the nested layouts, where
-            // `max_rect` would only report the inner column's width.
-            let toolbar_rect = ui.max_rect();
-            let style = ui.style_mut();
-            for font_id in style.text_styles.values_mut() {
-                font_id.size *= TOOLBAR_SCALE;
+        // Full screen hides the toolbar until the mouse moves, so the video owns the
+        // whole display. Windowed, it is an ordinary top panel; full screen, the same
+        // widgets are drawn into a floating overlay further down, which is why the
+        // video underneath never resizes as the toolbar comes and goes.
+        //
+        // The state is read back from the viewport rather than tracked in a field, so
+        // entering full screen by any other route — the green button, macOS's own
+        // ⌃⌘F — is just as authoritative as Vicomp's own command.
+        let fullscreen = root.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+
+        // Two of the three ways in funnel through here: the macOS menu item (set from
+        // AppKit's thread) and the keyboard. The toolbar button sends its own command
+        // as it is clicked. ⌘F is read outside the focus gate the transport keys sit
+        // behind — it is a command, not typing, so it should work from the timecode
+        // box too. On macOS the menu's accelerator consumes ⌘F before egui ever sees
+        // it, which is why this doesn't double-toggle there.
+        let mut toggle_fullscreen = root.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        #[cfg(target_os = "macos")]
+        if self.fullscreen_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            toggle_fullscreen = true;
+        }
+        if toggle_fullscreen {
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
+        #[cfg(target_os = "macos")]
+        if self.menu_fullscreen != fullscreen {
+            self.menu_fullscreen = fullscreen;
+            if let Some(menu) = &self.menu {
+                menu.set_fullscreen(fullscreen);
             }
-            style.spacing.interact_size *= TOOLBAR_SCALE;
-            style.spacing.button_padding *= TOOLBAR_SCALE;
-            style.spacing.item_spacing *= TOOLBAR_SCALE;
+        }
 
-            let view_btn_width = 40.0 * TOOLBAR_SCALE;
-            let row_h = ui.spacing().interact_size.y;
-            let total_h = row_h * 2.0 + ui.spacing().item_spacing.y;
+        // Stated as an invariant rather than as something to catch on the way in: in
+        // full screen the ffmpeg manager is simply never open. It is a second window,
+        // with the same nowhere-to-go problem that makes opening it leave full screen
+        // — so entering full screen with it up closes it, along with any confirmation
+        // it happened to be showing.
+        if fullscreen {
+            self.ffmpeg_window_open = false;
+            self.ffmpeg_delete_confirm = false;
+        }
 
-            ui.horizontal(|ui| {
-                // View-mode button: left column, spanning the full height of the
-                // two rows to its right (both the transport row and the seek row).
-                let mode_label = VIEW_MODES
-                    .iter()
-                    .find(|(mode, _)| *mode == self.view_mode)
-                    .map(|(_, label)| *label)
-                    .unwrap_or_default();
-                let btn_resp = ui
-                    .add_sized(
-                        [view_btn_width, total_h],
-                        egui::Button::new("")
-                            .fill(egui::Color32::from_black_alpha(130))
-                            .stroke(egui::Stroke::NONE)
-                            .corner_radius(4.0),
-                    )
-                    // Reports the mode currently in effect, not just what the button
-                    // does — the hand-painted icon is the only other clue, and the
-                    // two modes' glyphs are easy to confuse at toolbar size.
-                    .on_hover_text(format!("View mode: {mode_label}"));
-                paint_view_mode_icon(ui.painter(), btn_resp.rect, self.view_mode);
-                if btn_resp.hovered() {
-                    ui.painter().rect_stroke(
-                        btn_resp.rect,
-                        4.0,
-                        egui::Stroke::new(1.0, egui::Color32::WHITE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if btn_resp.clicked() {
-                    self.view_mode_menu_open ^= true;
-                }
-                if self.view_mode_menu_open {
-                    // A real `Area` (not a hand-painted overlay like the gear
-                    // popup) is required here: the gear popup lives inside the
-                    // last-drawn `CentralPanel`, so it's naturally on top, but
-                    // this menu is anchored from the *first*-drawn top panel —
-                    // without a dedicated foreground layer, the central panel's
-                    // video content would paint over it.
-                    let area_resp = egui::Area::new(egui::Id::new("view_mode_menu"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(btn_resp.rect.left_bottom() + egui::vec2(0.0, 4.0))
-                        .show(ui.ctx(), |ui| {
-                            let menu_row_h = 24.0;
-                            let menu_size = egui::vec2(140.0, menu_row_h * VIEW_MODES.len() as f32);
-                            let (menu_rect, _) = ui.allocate_exact_size(menu_size, egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(menu_rect, 4.0, egui::Color32::from_black_alpha(230));
-                            ui.painter().rect_stroke(
-                                menu_rect,
-                                4.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
-                                egui::StrokeKind::Inside,
-                            );
-                            for (i, (mode, label)) in VIEW_MODES.iter().enumerate() {
-                                let row_rect = egui::Rect::from_min_size(
-                                    menu_rect.left_top() + egui::vec2(0.0, i as f32 * menu_row_h),
-                                    egui::vec2(menu_rect.width(), menu_row_h),
-                                );
-                                let resp =
-                                    ui.interact(row_rect, ui.id().with(("view_mode_row", i)), egui::Sense::click());
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(row_rect, 0.0, egui::Color32::from_gray(55));
-                                }
-                                let icon_rect = egui::Rect::from_min_size(
-                                    row_rect.left_top() + egui::vec2(8.0, (menu_row_h - 14.0) / 2.0),
-                                    egui::vec2(26.0, 14.0),
-                                );
-                                paint_view_mode_icon(ui.painter(), icon_rect, *mode);
-                                ui.painter().text(
-                                    row_rect.left_center() + egui::vec2(42.0, 0.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    *label,
-                                    egui::TextStyle::Body.resolve(ui.style()),
-                                    egui::Color32::from_gray(230),
-                                );
-                                if resp.clicked() {
-                                    self.view_mode = *mode;
-                                    self.view_mode_menu_open = false;
-                                }
-                            }
-                        });
-                    // Unlike the gear button's settings popup (which only ever
-                    // closes via its own toggle), this dropdown also folds back
-                    // in on a click anywhere else — the button and the menu
-                    // itself are exempted so opening/selecting don't immediately
-                    // re-close it on the same click.
-                    let clicked_outside = ui.input(|i| i.pointer.any_click())
-                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
-                            !btn_resp.rect.contains(pos) && !area_resp.response.rect.contains(pos)
-                        });
-                    if clicked_outside {
-                        self.view_mode_menu_open = false;
-                    }
-                }
+        // The deferred half of opening the ffmpeg manager from full screen. macOS
+        // calls the window "not full screen" the moment the toggle is *asked for*,
+        // while the animation still has the best part of a second left to run, and a
+        // window created during it is adopted by the dying Space — which is what left
+        // both windows stranded in a Space that would no longer collapse. There is no
+        // completion signal to wait on here (winit sets its own flag at request time),
+        // so the wait is on the clock instead.
+        const FULLSCREEN_SETTLE: std::time::Duration = std::time::Duration::from_millis(1000);
+        if let Some(asked_at) = self.ffmpeg_window_after {
+            let waited = asked_at.elapsed();
+            if fullscreen {
+                // Back in full screen before it ever opened — the user changed their
+                // mind, so drop the request rather than yanking them out again.
+                self.ffmpeg_window_after = None;
+            } else if waited >= FULLSCREEN_SETTLE {
+                self.ffmpeg_window_after = None;
+                self.ffmpeg_window_open = true;
+            } else {
+                root.ctx().request_repaint_after(FULLSCREEN_SETTLE - waited);
+            }
+        }
 
-                // Loupe toggle + magnification dropdown, mirroring the view-mode
-                // control immediately to its left (same button chrome, same
-                // `Area`-on-Foreground reasoning, same click-outside-to-close).
-                // A split button: the magnifier toggles the loupe, and a narrow
-                // arrow strip beside it opens the magnification menu. Both are
-                // ordinary left-clicks — the dropdown needs a visible affordance
-                // rather than hiding on a right-click nobody would guess at. One
-                // rect is allocated and divided by hand so the two halves sit flush
-                // against each other, which `item_spacing` would otherwise prevent.
-                const LOUPE_ARROW_W: f32 = 14.0;
-                let (loupe_whole, _) = ui.allocate_exact_size(
-                    egui::vec2(view_btn_width + LOUPE_ARROW_W, total_h),
-                    egui::Sense::hover(),
-                );
-                let icon_rect =
-                    egui::Rect::from_min_size(loupe_whole.min, egui::vec2(view_btn_width, total_h));
-                let arrow_rect = egui::Rect::from_min_size(
-                    loupe_whole.min + egui::vec2(view_btn_width, 0.0),
-                    egui::vec2(LOUPE_ARROW_W, total_h),
-                );
-                let loupe_toggle = ui
-                    .interact(icon_rect, ui.id().with("loupe_toggle"), egui::Sense::click())
-                    // Names the shortcut, which is otherwise undiscoverable — the
-                    // toolbar is the only place the loupe advertises itself.
-                    .on_hover_text("Loupe (Z)");
-                let loupe_arrow =
-                    ui.interact(arrow_rect, ui.id().with("loupe_arrow"), egui::Sense::click());
-
-                ui.painter().rect_filled(loupe_whole, 4.0, egui::Color32::from_black_alpha(130));
-                paint_loupe_icon(ui.painter(), icon_rect, self.loupe.enabled);
-                // Hairline between the two halves, so the arrow reads as its own
-                // target rather than decoration on the toggle.
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(arrow_rect.left(), arrow_rect.top() + 4.0),
-                        egui::pos2(arrow_rect.left(), arrow_rect.bottom() - 4.0),
-                    ],
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
-                );
-                paint_dropdown_arrow(ui.painter(), arrow_rect, self.loupe_menu_open);
-                // Highlight only the half under the pointer, so it is obvious which
-                // of the two actions a click will hit.
-                for (r, hovered) in [(icon_rect, loupe_toggle.hovered()), (arrow_rect, loupe_arrow.hovered())] {
-                    if hovered {
-                        ui.painter().rect_stroke(
-                            r,
-                            4.0,
-                            egui::Stroke::new(1.0, egui::Color32::WHITE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-                if loupe_toggle.clicked() {
-                    self.loupe.enabled ^= true;
-                    self.loupe_menu_open = false;
-                }
-                if loupe_arrow.clicked() {
-                    self.loupe_menu_open ^= true;
-                }
-                if self.loupe_menu_open {
-                    let nearest = self.loupe.nearest_preset();
-                    let area_resp = egui::Area::new(egui::Id::new("loupe_menu"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(loupe_whole.left_bottom() + egui::vec2(0.0, 4.0))
-                        .show(ui.ctx(), |ui| {
-                            let menu_row_h = 24.0;
-                            let menu_size =
-                                egui::vec2(110.0, menu_row_h * Loupe::PRESETS.len() as f32);
-                            let (menu_rect, _) = ui.allocate_exact_size(menu_size, egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(menu_rect, 4.0, egui::Color32::from_black_alpha(230));
-                            ui.painter().rect_stroke(
-                                menu_rect,
-                                4.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
-                                egui::StrokeKind::Inside,
-                            );
-                            for (i, zoom) in Loupe::PRESETS.iter().enumerate() {
-                                let row_rect = egui::Rect::from_min_size(
-                                    menu_rect.left_top() + egui::vec2(0.0, i as f32 * menu_row_h),
-                                    egui::vec2(menu_rect.width(), menu_row_h),
-                                );
-                                let resp =
-                                    ui.interact(row_rect, ui.id().with(("loupe_row", i)), egui::Sense::click());
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(row_rect, 0.0, egui::Color32::from_gray(55));
-                                }
-                                // Tick the preset the current (possibly wheel-set)
-                                // magnification sits nearest, so the menu reflects
-                                // free zooming rather than only menu selections.
-                                if (*zoom - nearest).abs() < f32::EPSILON {
-                                    ui.painter().text(
-                                        row_rect.left_center() + egui::vec2(10.0, 0.0),
-                                        egui::Align2::LEFT_CENTER,
-                                        "\u{2713}",
-                                        egui::TextStyle::Body.resolve(ui.style()),
-                                        egui::Color32::WHITE,
-                                    );
-                                }
-                                ui.painter().text(
-                                    row_rect.left_center() + egui::vec2(30.0, 0.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    format!("{zoom:.0}\u{00d7}"),
-                                    egui::TextStyle::Body.resolve(ui.style()),
-                                    egui::Color32::from_gray(230),
-                                );
-                                if resp.clicked() {
-                                    self.loupe.set_zoom(*zoom);
-                                    // Choosing a magnification implies wanting to see it.
-                                    self.loupe.enabled = true;
-                                    self.loupe_menu_open = false;
-                                }
-                            }
-                        });
-                    let clicked_outside = ui.input(|i| i.pointer.any_click())
-                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
-                            !loupe_whole.contains(pos) && !area_resp.response.rect.contains(pos)
-                        });
-                    if clicked_outside {
-                        self.loupe_menu_open = false;
-                    }
-                }
-
-                ui.vertical(|ui| {
-                    // Same manual-centering technique as the seek row below: a nested
-                    // `ui.horizontal` always starts flush against the left edge, so the
-                    // only way to center it is to precompute its total width up front
-                    // and prepend a leading `add_space`. That space is measured from
-                    // `toolbar_rect`'s centre — the window's — so the row stays put as
-                    // buttons are added to the left edge, rather than being pushed
-                    // right along with the shrinking leftover column.
-                    let btn_font = egui::TextStyle::Button.resolve(ui.style());
-                    let btn_pad = ui.spacing().button_padding.x * 2.0;
-                    let text_w = |s: &str| {
-                        ui.ctx().fonts_mut(|f| {
-                            f.layout_no_wrap(s.to_string(), btn_font.clone(), egui::Color32::WHITE).size().x
-                        })
-                    };
-                    let play_w = text_w("⏸").max(text_w("▶")) + btn_pad;
-                    let restart_w = text_w("⏮") + btn_pad;
-                    let back_w = text_w("−1f") + btn_pad;
-                    let fwd_w = text_w("+1f") + btn_pad;
-                    let body_font = egui::TextStyle::Body.resolve(ui.style());
-                    let body_w = |s: &str| {
-                        ui.ctx().fonts_mut(|f| {
-                            f.layout_no_wrap(s.to_string(), body_font.clone(), egui::Color32::WHITE).size().x
-                        })
-                    };
-                    // Sized for the widest preset label, so the combo box (and with it
-                    // this row's centring) doesn't jitter as the speed changes.
-                    let speed_w = SPEED_PRESETS
-                        .iter()
-                        .map(|r| body_w(&speed_label(*r)))
-                        .fold(0.0, f32::max)
-                        + ui.spacing().icon_width
-                        + ui.spacing().icon_spacing
-                        + btn_pad;
-                    let label_w = body_w("speed");
-                    const SEPARATOR_WIDTH: f32 = 6.0 * TOOLBAR_SCALE;
-                    let spacing = ui.spacing().item_spacing.x;
-                    let content_width = play_w
-                        + restart_w
-                        + back_w
-                        + fwd_w
-                        + SEPARATOR_WIDTH
-                        + speed_w
-                        + label_w
-                        + spacing * 6.0;
-                    let pad =
-                        (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
-
-                    ui.horizontal(|ui| {
-                        ui.add_space(pad);
-
-                        let playing = self.clock.is_playing();
-                        if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
-                            self.clock.toggle();
-                        }
-                        if ui.button("⏮").clicked() {
-                            self.clock.seek(0.0);
-                        }
-                        let fps = self.reference_fps();
-                        if ui.button("−1f").clicked() {
-                            self.clock.step_frames(-1, fps);
-                        }
-                        if ui.button("+1f").clicked() {
-                            self.clock.step_frames(1, fps);
-                        }
-
-                        ui.separator();
-                        let mut rate = self.clock.rate();
-                        egui::ComboBox::new("playback_speed", "speed")
-                            .width(speed_w)
-                            .selected_text(speed_label(rate))
-                            .show_ui(ui, |ui| {
-                                for preset in SPEED_PRESETS {
-                                    ui.selectable_value(&mut rate, preset, speed_label(preset));
-                                }
-                            });
-                        if rate != self.clock.rate() {
-                            self.clock.set_rate(rate);
-                        }
-                    });
-
-                    let dur = self.clock.duration().max(1e-6);
-                    let with_hours = dur >= 3600.0;
-
-                    // A nested `ui.horizontal` (which is what `Slider` and this whole row
-                    // use) always starts flush against the left edge of its parent — egui
-                    // only knows its width *after* laying it out, so wrapping it in
-                    // `vertical_centered` can't recenter it. Instead, size everything up
-                    // front and center by hand with a leading `add_space`.
-                    const SLIDER_WIDTH: f32 = 400.0 * TOOLBAR_SCALE;
-                    let time_font = egui::TextStyle::Monospace.resolve(ui.style());
-                    // Widest timecode ever shown ("HH:mm:ss.ms"); a touch of padding for
-                    // the text edit's own inner margin so digits don't touch the frame.
-                    let time_box_width = ui.ctx().fonts_mut(|f| {
-                        f.layout_no_wrap("00:00:00.000".to_string(), time_font.clone(), egui::Color32::WHITE)
-                            .size()
-                            .x
-                    }) + 10.0;
-                    let spacing = ui.spacing().item_spacing.x;
-                    let content_width = time_box_width + SLIDER_WIDTH + time_box_width + 2.0 * spacing;
-                    let pad =
-                        (toolbar_rect.center().x - content_width / 2.0 - ui.max_rect().left()).max(0.0);
-
-                    let time_edit_id = egui::Id::new("timecode_edit");
-                    let editing = ui.memory(|m| m.has_focus(time_edit_id));
-                    if !editing {
-                        self.time_edit = format_timecode(self.clock.now(), with_hours);
-                    }
-
-                    let mut pos = self.clock.now();
-                    let mut seek_to = None;
-                    let row_height = ui.spacing().interact_size.y;
-                    ui.horizontal(|ui| {
-                        ui.add_space(pad);
-
-                        let edit_resp = ui.add_sized(
-                            [time_box_width, row_height],
-                            egui::TextEdit::singleline(&mut self.time_edit)
-                                .id(time_edit_id)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if let Some(t) = parse_timecode(&self.time_edit) {
-                                seek_to = Some(t.clamp(0.0, dur));
-                            }
-                        }
-
-                        ui.spacing_mut().slider_width = SLIDER_WIDTH;
-                        let resp = ui.add(
-                            egui::Slider::new(&mut pos, 0.0..=dur)
-                                .show_value(false)
-                                .handle_shape(egui::style::HandleShape::Circle)
-                                .trailing_fill(true),
-                        );
-                        if resp.changed() {
-                            seek_to = Some(pos);
-                        }
-
-                        ui.add_sized(
-                            [time_box_width, row_height],
-                            egui::Label::new(egui::RichText::new(format_timecode(dur, with_hours)).font(time_font)),
-                        );
-                    });
-                    if let Some(t) = seek_to {
-                        self.clock.seek(t);
-                    }
-                });
-
-                // ffmpeg-manager button: pinned to the far right of the toolbar,
-                // spanning both rows like the view-mode button mirrors it on the
-                // left. Consuming the leftover width in a right-to-left layout keeps
-                // it against the panel edge without disturbing the centered transport.
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), total_h),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        // The film-frame glyph gives no hint that this is where a
-                        // missing ffmpeg gets resolved, so the tooltip says whether
-                        // one is actually resolved — that is the question the button
-                        // exists to answer.
-                        let ffmpeg_tip = match self.ffmpeg.as_ref() {
-                            Some(_) => "FFmpeg manager",
-                            None => "FFmpeg manager — no ffmpeg found",
-                        };
-                        let ffmpeg_btn = ui
-                            .add_sized(
-                                [view_btn_width, total_h],
-                                egui::Button::new("")
-                                    .fill(egui::Color32::from_black_alpha(130))
-                                    .stroke(egui::Stroke::NONE)
-                                    .corner_radius(4.0),
-                            )
-                            .on_hover_text(ffmpeg_tip);
-                        paint_ffmpeg_icon(ui.painter(), ffmpeg_btn.rect, self.ffmpeg.is_some());
-                        if ffmpeg_btn.hovered() {
-                            ui.painter().rect_stroke(
-                                ffmpeg_btn.rect,
-                                4.0,
-                                egui::Stroke::new(1.0, egui::Color32::WHITE),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if ffmpeg_btn.clicked() {
-                            self.ffmpeg_window_open ^= true;
-                        }
-                    },
-                );
-            });
-        });
+        // What keeps the full-screen toolbar up: the mouse having moved recently, the
+        // pointer resting on the toolbar itself (reaching for a button must not make
+        // the button leave), or a dropdown of its own standing open.
+        /// Seconds the toolbar stays up after the mouse stops, then seconds spent
+        /// fading out. It fades rather than cutting because a control vanishing on a
+        /// frame boundary reads as a glitch, while a fade reads as the app getting
+        /// out of the way.
+        const TOOLBAR_LINGER: f32 = 1.0;
+        const TOOLBAR_FADE: f32 = 0.45;
+        let pointer = root.ctx().input(|i| i.pointer.latest_pos());
+        if pointer.is_some() && pointer != self.last_pointer {
+            self.last_pointer = pointer;
+            self.pointer_stirred_at = std::time::Instant::now();
+        }
+        let still_for = self.pointer_stirred_at.elapsed().as_secs_f32();
+        let held_open = self.view_mode_menu_open
+            || self.loupe_menu_open
+            || pointer.is_some_and(|p| self.toolbar_overlay_rect.contains(p));
+        // Anything holding the toolbar open pins it back at full opacity, so a fade
+        // already under way snaps back the moment the mouse moves.
+        let toolbar_alpha = if held_open {
+            1.0
+        } else {
+            ((TOOLBAR_LINGER + TOOLBAR_FADE - still_for) / TOOLBAR_FADE).clamp(0.0, 1.0)
+        };
+        let toolbar_visible = !fullscreen || toolbar_alpha > 0.0;
+        if fullscreen && !held_open {
+            // Nothing else need happen between now and the fade, so ask for the
+            // frames that carry it out: one at the end of the linger, then every
+            // frame while it is actually fading. Otherwise the toolbar would sit
+            // there, half-faded, until some unrelated repaint came along.
+            if still_for < TOOLBAR_LINGER {
+                root.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f32(TOOLBAR_LINGER - still_for));
+            } else if toolbar_alpha > 0.0 {
+                root.ctx().request_repaint();
+            }
+        }
+        if !fullscreen {
+            egui::Panel::top("toolbar").show(root, |ui| self.show_toolbar(ui));
+        }
 
         egui::CentralPanel::default().show(root, |ui| {
             let rect = ui.available_rect_before_wrap();
@@ -2607,6 +2904,33 @@ impl eframe::App for App {
                 }
             }
         });
+
+        // The full-screen toolbar: the very same widgets as the panel above, floated
+        // over the video on a foreground layer instead of taking a slice of the
+        // layout. Its rect is remembered so hovering it counts as keeping it awake.
+        if fullscreen && toolbar_visible {
+            let ctx = root.ctx().clone();
+            // `content_rect`, not the raw viewport: on a notched display in full
+            // screen this is what keeps the toolbar clear of the camera housing.
+            let screen = ctx.content_rect();
+            let overlay = egui::Area::new(egui::Id::new("toolbar_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.left_top())
+                .show(&ctx, |ui| {
+                    ui.set_width(screen.width());
+                    // Fades the whole overlay — frame, widgets and hand-painted icons
+                    // alike — since every painter below inherits this.
+                    ui.set_opacity(toolbar_alpha);
+                    egui::Frame::side_top_panel(ui.style())
+                        // Translucent rather than opaque: it should read as floating
+                        // over the picture, not as a band cut out of it.
+                        .fill(egui::Color32::from_black_alpha(215))
+                        .show(ui, |ui| self.show_toolbar(ui));
+                });
+            self.toolbar_overlay_rect = overlay.response.rect;
+        } else {
+            self.toolbar_overlay_rect = egui::Rect::NOTHING;
+        }
 
         // ffmpeg install dialog + manager window, drawn last so they overlay the
         // rest. `ctx` is an Arc handle, cheap to clone, and sidesteps borrowing
