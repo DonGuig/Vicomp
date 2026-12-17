@@ -1,0 +1,82 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "cargo build (debug)",
+            "type": "cargo",
+            "command": "build",
+            "args": ["-p", "vicomp"],
+            "problemMatcher": ["$rustc"],
+            "group": "build"
+        },
+        {
+            "label": "cargo build (release)",
+            "type": "cargo",
+            "command": "build",
+            "args": ["-p", "vicomp", "--release"],
+            "problemMatcher": ["$rustc"],
+            "group": "build"
+        },
+
+        // --- Packaging (see README "Package") -------------------------------------
+        // cargo-packager doesn't build the binary itself (its hook can't see
+        // --target), so each "package:" task depends on a hidden release build for
+        // the same target. Output lands in target/<triple>/release/.
+
+        {
+            "label": "build release aarch64-apple-darwin",
+            "type": "cargo",
+            "command": "build",
+            "args": ["-p", "vicomp", "--release", "--target", "aarch64-apple-darwin"],
+            "problemMatcher": ["$rustc"],
+            "hide": true
+        },
+        {
+            "label": "build release x86_64-apple-darwin",
+            "type": "cargo",
+            "command": "build",
+            "args": ["-p", "vicomp", "--release", "--target", "x86_64-apple-darwin"],
+            "problemMatcher": ["$rustc"],
+            "hide": true
+        },
+        {
+            "label": "build release x86_64-pc-windows-msvc",
+            "type": "cargo",
+            "command": "build",
+            "args": ["-p", "vicomp", "--release", "--target", "x86_64-pc-windows-msvc"],
+            "problemMatcher": ["$rustc"],
+            "hide": true
+        },
+        {
+            // `app,dmg` rather than just `dmg`: the dmg format deletes its
+            // intermediate .app, and the "Package & run" launch configs need it.
+            // CI=true skips create-dmg's Finder-layout AppleScript, which macOS
+            // blocks without Automation permission.
+            "label": "package: macOS (Apple Silicon)",
+            "type": "shell",
+            "command": "cargo",
+            "args": ["packager", "-p", "vicomp", "--release", "--target", "aarch64-apple-darwin", "-f", "app,dmg"],
+            "options": { "env": { "CI": "true" } },
+            "dependsOn": "build release aarch64-apple-darwin",
+            "problemMatcher": []
+        },
+        {
+            "label": "package: macOS (Intel)",
+            "type": "shell",
+            "command": "cargo",
+            "args": ["packager", "-p", "vicomp", "--release", "--target", "x86_64-apple-darwin", "-f", "app,dmg"],
+            "options": { "env": { "CI": "true" } },
+            "dependsOn": "build release x86_64-apple-darwin",
+            "problemMatcher": []
+        },
+        {
+            // Run from VS Code on Windows: NSIS packaging only works there.
+            "label": "package: Windows (x64)",
+            "type": "shell",
+            "command": "cargo",
+            "args": ["packager", "-p", "vicomp", "--release", "--target", "x86_64-pc-windows-msvc", "-f", "nsis"],
+            "dependsOn": "build release x86_64-pc-windows-msvc",
+            "problemMatcher": []
+        }
+    ]
+}

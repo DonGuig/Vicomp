@@ -12,7 +12,6 @@
 # OS / editor cruft
 .DS_Store
 .idea/
-.vscode/
 
 # Bundled third-party binaries (downloaded manually, not committed — see
 # app/vicomp/vendor/{ffmpeg,mediainfo}/README.md). Everything but the READMEs.

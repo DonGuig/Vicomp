@@ -1,0 +1,52 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug vicomp",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": ["build", "-p", "vicomp"]
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "name": "Release vicomp",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": ["build", "-p", "vicomp", "--release"]
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}"
+        },
+
+        // Package, then run the binary *inside* the packaged .app, so it resolves
+        // ffmpeg/mediainfo from Contents/MacOS/ exactly as a user's copy will. PATH
+        // is cut down to what a Finder-launched app gets, so a system ffmpeg can't
+        // quietly stand in for a missing bundled one. (The .dmg is built alongside.)
+        // No Windows equivalent: there the packaged app only exists once installed.
+        {
+            "name": "Package & run macOS (Apple Silicon)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "package: macOS (Apple Silicon)",
+            "program": "${workspaceFolder}/target/aarch64-apple-darwin/release/Vicomp.app/Contents/MacOS/vicomp",
+            "args": [],
+            "env": { "PATH": "/usr/bin:/bin:/usr/sbin:/sbin" },
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            // Runs under Rosetta on an Apple Silicon Mac.
+            "name": "Package & run macOS (Intel)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "package: macOS (Intel)",
+            "program": "${workspaceFolder}/target/x86_64-apple-darwin/release/Vicomp.app/Contents/MacOS/vicomp",
+            "args": [],
+            "env": { "PATH": "/usr/bin:/bin:/usr/sbin:/sbin" },
+            "cwd": "${workspaceFolder}"
+        }
+    ]
+}
