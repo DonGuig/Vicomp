@@ -1382,11 +1382,14 @@ impl eframe::App for App {
         // behind — it is a command, not typing, so it should work from the timecode
         // box too. On macOS the menu's accelerator consumes ⌘F before egui ever sees
         // it, which is why this doesn't double-toggle there.
-        let mut toggle_fullscreen = root.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+        // The swap runs every frame regardless of the keyboard, so a menu pick can't
+        // linger to a later frame.
         #[cfg(target_os = "macos")]
-        if self.fullscreen_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            toggle_fullscreen = true;
-        }
+        let menu_requested = self.fullscreen_requested.swap(false, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_os = "macos"))]
+        let menu_requested = false;
+        let toggle_fullscreen =
+            menu_requested || root.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
         if toggle_fullscreen {
             root.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
