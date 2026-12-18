@@ -1850,19 +1850,17 @@ impl eframe::App for App {
                     // White rim around the disc, painted after the callback so it
                     // sits over the video. egui strokes it antialiased, which is
                     // both crisper and far simpler than ringing it in the shader.
-                    // In `Split` both slots share one picture rect, so only slot 0
-                    // draws or the same circle gets stroked twice.
+                    // Clipped to the pane like the disc itself: in `Split` both slots
+                    // share one circle and each strokes its own half, since slot 1's
+                    // video would paint over anything slot 0 drew on that side.
                     if let Some(uv) = loupe_uv {
-                        let draw = view_mode == ViewMode::SideBySide || slot == 0;
-                        if draw {
-                            let centre = picture.min
-                                + egui::vec2(uv[0] * picture.width(), uv[1] * picture.height());
-                            ui.painter().circle_stroke(
-                                centre,
-                                self.loupe.radius_frac_for(view_mode) * fit_within.height(),
-                                egui::Stroke::new(1.5, egui::Color32::WHITE),
-                            );
-                        }
+                        let centre = picture.min
+                            + egui::vec2(uv[0] * picture.width(), uv[1] * picture.height());
+                        ui.painter().with_clip_rect(pane).circle_stroke(
+                            centre,
+                            self.loupe.radius_frac_for(view_mode) * fit_within.height(),
+                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        );
                     }
                 } else {
                     // No picture. Say which of the three reasons it is: they call for
