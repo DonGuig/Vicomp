@@ -1,11 +1,72 @@
 # Vicomp
 
-Native side-by-side video **comparison** tool: open up to two videos, play them
-synchronized on a master clock with per-source time offsets, and compare
-frame-accurately — built in Rust with egui + wgpu.
+Compare two videos side by side, in sync and frame by frame. Vicomp is a native app for
+macOS and Windows, made for checking encodes, grades and versions against each other.
 
-> © 2026 Guillaume Couturier. Open source under GPL-3.0-or-later (see `LICENSE`). Ships with `ffmpeg`
-> (decode) and `mediainfo` (metadata) as bundled command-line tools.
+![Two encodes of the same shot, side by side](docs/side-by-side.png)
+
+![The loupe over the split view, with one encode on each side of the divider](docs/split-loupe.png)
+
+- **Two views:** side by side, or one picture split by a divider you can drag.
+- **Always in sync:** both videos follow one clock. Each can be offset, in seconds or in
+  frames, to line up versions that don't start at the same point.
+- **Frame accurate:** step one frame at a time, or play from 0.1× to 2×.
+- **Loupe:** magnify the same detail of both videos, from 2× to 32×, pixel for pixel.
+- **Faithful picture:** 8, 10 and 12-bit video in 4:2:0, 4:2:2, 4:4:4 or RGB is shown
+  with its own colour range and matrix. HDR is not supported yet.
+- **Audio:** listen to either video, each with its own volume.
+- **Honest playback:** a notice under a video tells you when it drops frames.
+
+It opens MP4, MOV, MKV, M4V, AVI, WebM and MXF files.
+
+## Install
+
+Download the file for your computer from the
+[latest release](https://github.com/DonGuig/Vicomp/releases/latest). Nothing else is needed.
+
+| Computer | File |
+|----------|------|
+| Mac with Apple Silicon (M1 or later), macOS 12 or later | `Vicomp_…_aarch64.dmg` |
+| Mac with an Intel processor, macOS 12 or later | `Vicomp_…_x64.dmg` |
+| Windows (x64) | `vicomp_…_x64-setup.exe` |
+
+Vicomp isn't signed with a paid developer certificate, so the system warns you the
+first time.
+
+**macOS:** open the `.dmg` and drag Vicomp to Applications. Open it once and dismiss the
+warning. Then go to System Settings → Privacy & Security, scroll down, and click
+**Open Anyway** next to the message about Vicomp.
+
+**Windows:** run the installer. If SmartScreen says it protected your PC, click
+**More info**, then **Run anyway**.
+
+## Use
+
+Drop a video on each half of the window, or click **Open Video…**. Move the mouse over a
+video to see its details, replace it, hear it, or open its settings for the offset.
+
+| Key | Action |
+|-----|--------|
+| Space | Play / pause |
+| ← → | Previous / next frame |
+| Enter | Back to the start |
+| Z | Loupe on / off (scroll or pinch to change its zoom) |
+| Esc | Loupe off |
+| ⌘F / Ctrl+F | Full screen |
+
+## License
+
+© 2026 Guillaume Couturier. Vicomp is free software under the GNU General Public
+License, version 3 or later (see [LICENSE](LICENSE)). It ships with
+[FFmpeg](https://ffmpeg.org) and [MediaInfo](https://mediaarea.net/en/MediaInfo) as
+separate programs; their notices and those of the other libraries are in
+[licenses/](licenses/).
+
+The screenshots show *Big Buck Bunny*, © 2008 Blender Foundation
+([peach.blender.org](https://peach.blender.org)), 2013 version by Janus Bager Kristensen,
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+
+# Development
 
 ## Workspace layout
 
@@ -71,16 +132,10 @@ python3 scripts/ffmpeg-notices.py                            # bundled ffmpeg: u
 
 `licenses/mediainfo.txt` is kept by hand.
 
-Packages are **unsigned** for now: macOS users have to allow the app once in
-System Settings → Privacy & Security, and Windows shows a SmartScreen
-"unknown publisher" prompt.
+There is no developer certificate for now. The Windows installer is unsigned, and the
+macOS app only has an ad hoc signature, without which macOS would call a downloaded
+copy "damaged".
 
-## Status
-
-Playback, per-source offsets, side-by-side / draggable-split view modes,
-frame-accurate stepping, source-adaptive pixel formats (8/10/12-bit ×
-4:2:0/4:2:2/4:4:4, or native RGB), and audio (single-source solo, stereo,
-per-source volume) are all in place. Vicomp targets macOS and Windows
-only; Linux is not supported.
+Vicomp targets macOS and Windows only; Linux is not supported.
 
 See `CLAUDE.md` for full architecture notes and settled decisions.
