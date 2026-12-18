@@ -3300,7 +3300,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vicomp"
-version = "0.0.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "muda",
@@ -3315,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "vicomp-audio"
-version = "0.0.0"
+version = "0.9.0"
 dependencies = [
  "cpal",
  "vicomp-core",
@@ -3323,11 +3323,11 @@ dependencies = [
 
 [[package]]
 name = "vicomp-core"
-version = "0.0.0"
+version = "0.9.0"
 
 [[package]]
 name = "vicomp-decode"
-version = "0.0.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "vicomp-render"
-version = "0.0.0"
+version = "0.9.0"
 dependencies = [
  "bytemuck",
  "egui",

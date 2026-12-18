@@ -250,7 +250,7 @@ mod macos_menu {
 
     use eframe::egui;
     use muda::accelerator::{Accelerator, Code, Modifiers};
-    use muda::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+    use muda::{AboutMetadata, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 
     /// Held by the app for the whole run: dropping the [`Menu`] would take the menu
     /// bar down with it, and the item is kept so its wording can follow the window.
@@ -281,11 +281,28 @@ mod macos_menu {
         // so the shorter chord is free and is what the app's users reach for.
         let accel = Accelerator::new(Modifiers::META, Code::KeyF);
         let fullscreen = MenuItem::new("Enter Full Screen", true, Some(accel));
+        let about = AboutMetadata {
+            name: Some("Vicomp".into()),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            // Otherwise macOS adds the bundle's build number, a mere timestamp, after it.
+            short_version: Some(String::new()),
+            copyright: Some("Free software under the GNU GPL, version 3 or later".into()),
+            // MediaInfo's license asks for its sentence, word for word.
+            credits: Some(
+                "Side-by-side video comparison\n\
+                 https://github.com/DonGuig/Vicomp\n\n\
+                 Plays video with FFmpeg.\n\
+                 This product uses MediaInfo library, Copyright (c) 2002-2025 MediaArea.net SARL.\n\n\
+                 License texts: Contents/Resources/licenses in the app"
+                    .into(),
+            ),
+            ..Default::default()
+        };
         let app_menu = Submenu::with_items(
             "Vicomp",
             true,
             &[
-                &PredefinedMenuItem::about(Some("About Vicomp"), None) as &dyn IsMenuItem,
+                &PredefinedMenuItem::about(Some("About Vicomp"), Some(about)) as &dyn IsMenuItem,
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::services(None),
                 &PredefinedMenuItem::separator(),
