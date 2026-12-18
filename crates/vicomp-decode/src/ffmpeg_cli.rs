@@ -12,9 +12,11 @@
 //! within a short window is served by reading forward, while a backward jump or a
 //! large forward jump respawns `ffmpeg` with an accurate `-ss` seek.
 
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use vicomp_core::{frame_index_at, frame_start_pts, Seconds, VideoInfo};
 
@@ -23,6 +25,11 @@ use crate::{DecodeError, Frame, PipeFormat};
 /// Reading forward more than this many frames to reach a target triggers a reseek
 /// (respawn) instead, since decoding-and-discarding that many frames is slower.
 const FORWARD_SEEK_THRESHOLD: i64 = 48;
+
+/// How long to wait before running `ffmpeg` again after it failed, unless the user
+/// seeks. Without a pause, playback would launch a doomed process for every frame;
+/// without a retry, a file that comes back (a remounted drive) would stay broken.
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(1);
 
 /// Location of the `ffmpeg` executable that decodes video (here) and audio
 /// (`vicomp-audio`).
@@ -163,6 +170,11 @@ pub struct FfmpegCliDecoder {
     frame_bytes: usize,
     child: Option<Child>,
     reader: Option<BufReader<std::process::ChildStdout>>,
+    /// Collects the end of `child`'s stderr, for when it fails. A thread of its own
+    /// because a full, unread stderr pipe would block ffmpeg forever.
+    stderr: Option<JoinHandle<String>>,
+    /// Set while the last run of `ffmpeg` ended in failure.
+    failed_at: Option<Instant>,
     /// Index of the frame the next `read_next` call will produce.
     next_index: i64,
     /// The most recently produced frame and its index (serves repeat requests).
@@ -189,6 +201,8 @@ impl FfmpegCliDecoder {
             frame_bytes,
             child: None,
             reader: None,
+            stderr: None,
+            failed_at: None,
             next_index: 0,
             current: None,
         })
@@ -197,6 +211,8 @@ impl FfmpegCliDecoder {
     /// (Re)spawn `ffmpeg`, accurately seeking so its first output frame is `from_index`.
     fn spawn(&mut self, from_index: i64) -> Result<(), DecodeError> {
         self.kill_child();
+        self.failed_at = None;
+        self.next_index = from_index.max(0);
         let ss = frame_start_pts(from_index.max(0), self.info.fps);
         let mut child = crate::tool_command(&self.tools.ffmpeg)
             .args(["-nostdin", "-loglevel", "error"])
@@ -216,7 +232,7 @@ impl FfmpegCliDecoder {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| DecodeError::ToolNotFound(format!("{}: {e}", self.tools.ffmpeg.display())))?;
 
@@ -225,8 +241,8 @@ impl FfmpegCliDecoder {
             .take()
             .ok_or_else(|| DecodeError::Decode("ffmpeg produced no stdout pipe".into()))?;
         self.reader = Some(BufReader::with_capacity(self.frame_bytes.max(1), stdout));
+        self.stderr = child.stderr.take().map(|err| std::thread::spawn(move || last_lines(err)));
         self.child = Some(child);
-        self.next_index = from_index.max(0);
         Ok(())
     }
 
@@ -236,6 +252,36 @@ impl FfmpegCliDecoder {
             let _ = c.wait();
         }
         self.reader = None;
+        self.stderr = None;
+    }
+
+    /// Once the pipe has run dry: a plain end of stream if `ffmpeg` exited cleanly,
+    /// otherwise the reason it gave. Both look the same from the pipe alone, and
+    /// taking a failure for the end of the video leaves a frozen or empty pane with
+    /// no explanation.
+    fn finish_child(&mut self) -> Result<(), DecodeError> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(()); // already accounted for; the target is simply past the end
+        };
+        let status = child.wait()?;
+        let said = self.stderr.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        // `failed_at` comes from the caller, `frame_at`. The old picture goes too:
+        // holding it would look like a paused video.
+        self.reader = None;
+        self.current = None;
+        // By far the likeliest failure on a video that did open, and worth better
+        // words than ffmpeg's: it keeps playing from its open handle after the file
+        // is moved, then dies on the next seek, long after the cause.
+        if !self.media.exists() {
+            return Err(DecodeError::Open(format!(
+                "{} is no longer there. Was it moved, renamed or deleted?",
+                self.media.display()
+            )));
+        }
+        Err(DecodeError::Decode(if said.is_empty() { format!("ffmpeg stopped ({status})") } else { said }))
     }
 
     /// Read exactly one raw frame from the pipe, advancing `next_index`.
@@ -262,10 +308,49 @@ impl FfmpegCliDecoder {
                 self.next_index += 1;
                 Ok(Some(frame))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => self.finish_child().map(|()| None),
             Err(e) => Err(DecodeError::Io(e)),
         }
     }
+
+    /// Produce the frame at `target_index`, reseeking if reading on isn't an option.
+    fn advance_to(&mut self, target_index: i64) -> Result<Option<Frame>, DecodeError> {
+        let jump = target_index < self.next_index || target_index - self.next_index > FORWARD_SEEK_THRESHOLD;
+        let need_spawn = jump
+            || match self.failed_at {
+                Some(at) => at.elapsed() >= RETRY_AFTER_FAILURE,
+                None => self.reader.is_none(),
+            };
+        if need_spawn {
+            self.spawn(target_index)?;
+        } else if self.failed_at.is_some() {
+            return Ok(None); // already reported
+        }
+
+        // Read forward until we've produced the target frame (or hit EOF).
+        while self.next_index <= target_index {
+            if self.read_next()?.is_none() {
+                break;
+            }
+        }
+        Ok(self.current.as_ref().map(|(_, f)| f.clone()))
+    }
+}
+
+/// Drain ffmpeg's stderr, keeping the last two lines: it states the cause, then a
+/// summary. The `[in#0 @ 0x…]` prefix naming the component means nothing to a user.
+fn last_lines(stderr: impl Read) -> String {
+    let mut tail = [String::new(), String::new()];
+    for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim();
+        let line = if line.starts_with('[') { line.split_once("] ").map_or(line, |(_, rest)| rest) } else { line };
+        if !line.is_empty() {
+            tail.rotate_left(1);
+            tail[1] = line.to_string();
+        }
+    }
+    tail.join(" ").trim().to_string()
 }
 
 impl Drop for FfmpegCliDecoder {
@@ -289,21 +374,11 @@ impl crate::Decoder for FfmpegCliDecoder {
             }
         }
 
-        // Decide whether to reseek or read forward.
-        let need_spawn = self.reader.is_none()
-            || target_index < self.next_index
-            || target_index - self.next_index > FORWARD_SEEK_THRESHOLD;
-        if need_spawn {
-            self.spawn(target_index)?;
+        let result = self.advance_to(target_index);
+        if result.is_err() {
+            self.failed_at = Some(Instant::now());
         }
-
-        // Read forward until we've produced the target frame (or hit EOF).
-        while self.next_index <= target_index {
-            if self.read_next()?.is_none() {
-                break;
-            }
-        }
-        Ok(self.current.as_ref().map(|(_, f)| f.clone()))
+        result
     }
 
     fn seek(&mut self, target: Seconds) -> Result<(), DecodeError> {
@@ -320,6 +395,18 @@ mod tests {
     fn parse_hms_seconds() {
         assert!((parse_hms("00:00:04.00") - 4.0).abs() < 1e-9);
         assert!((parse_hms("01:02:03.5") - 3723.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn last_lines_keeps_the_cause_without_the_component_prefix() {
+        let old_option = "Unrecognized option 'vsync'.\nError splitting the argument list: Option not found\n";
+        assert_eq!(
+            last_lines(old_option.as_bytes()),
+            "Unrecognized option 'vsync'. Error splitting the argument list: Option not found"
+        );
+        let prefixed = "noise\r\n[a @ 0x1] first\r\n\r\n[in#0 @ 0x2] Invalid data\r\n";
+        assert_eq!(last_lines(prefixed.as_bytes()), "first Invalid data");
+        assert_eq!(last_lines(&b""[..]), "");
     }
 
     #[test]

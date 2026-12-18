@@ -54,7 +54,8 @@ cargo clippy                # lint (keep it warning-clean for new code)
 cargo run                   # launch the app (default-run = vicomp)
 ```
 
-The decode integration test needs real inputs and **skips (passes) when unset**:
+The decode and render tests make their own clips with the bundled ffmpeg (they skip only
+without ffmpeg/mediainfo). To run the decode test on a real file instead:
 
 ```bash
 VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture

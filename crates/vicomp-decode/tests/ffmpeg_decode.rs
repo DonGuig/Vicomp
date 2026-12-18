@@ -1,30 +1,103 @@
 //! End-to-end checks of the ffmpeg-CLI decoder against real clips.
 //!
-//! Each test skips (passes) unless its env var points at a video file (and, for the
-//! format-verification tests, `mediainfo` is also on PATH), so CI without media/tools
-//! stays green. Run locally with:
+//! Each test makes its own clip with the ffmpeg under test, so a plain `cargo test`
+//! notices when a new ffmpeg stops accepting Vicomp's arguments. They used to skip
+//! without a clip, and so passed while 9.1 broke every decode. They still skip when
+//! there is no `ffmpeg`/`mediainfo` at all. To try a real file instead:
 //!
 //! ```sh
 //! VICOMP_TEST_CLIP=/path/to/clip.mp4 cargo test -p vicomp-decode --test ffmpeg_decode -- --nocapture
 //! ```
 //!
-//! See `assets/README.md` for the format-verification clips
+//! See `assets/README.md` for the real format-verification clips
 //! (`VICOMP_TEST_CLIP_420_10B`/`_422_10B`/`_444_12B`) and how they were made.
+
+use std::path::{Path, PathBuf};
 
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
 use vicomp_decode::{ChromaSubsampling, ColorRange, ColorSpace, Decoder, PipeFormat, PixelFormat, PixelLayout};
 
+/// A clip written for one test, deleted when it ends.
+struct TempClip(PathBuf);
+
+impl Drop for TempClip {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write a 3-second test clip. FFV1 is ffmpeg's own and lossless in every pixel
+/// format used here, so this needs no optional encoder.
+fn make_clip(tools: &FfmpegTools, name: &str, pix_fmt: &str) -> TempClip {
+    let clip = TempClip(std::env::temp_dir().join(format!("vicomp-{}-{name}.mkv", std::process::id())));
+    let status = std::process::Command::new(&tools.ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=3"])
+        .args(["-pix_fmt", pix_fmt, "-c:v", "ffv1"])
+        .arg(&clip.0)
+        .status()
+        .expect("spawn ffmpeg to make the clip");
+    assert!(status.success(), "ffmpeg failed to write {}", clip.0.display());
+    clip
+}
+
+/// The clip named by `env_var`, or else a generated one.
+fn clip_or_generated(tools: &FfmpegTools, env_var: &str, pix_fmt: &str) -> (PathBuf, Option<TempClip>) {
+    match std::env::var_os(env_var) {
+        Some(clip) => (clip.into(), None),
+        None => {
+            let clip = make_clip(tools, env_var, pix_fmt);
+            (clip.0.clone(), Some(clip))
+        }
+    }
+}
+
+/// A failing ffmpeg must come back as an error that says why, not as a silent end of
+/// stream, and must not be relaunched for every frame asked of it meanwhile.
 #[test]
-fn decodes_real_clip_forward_and_backward() {
-    let Some(clip) = std::env::var_os("VICOMP_TEST_CLIP") else {
-        eprintln!("VICOMP_TEST_CLIP not set — skipping real-decode test");
+fn a_file_that_disappears_is_reported() {
+    let Some(tools) = FfmpegTools::locate() else {
+        eprintln!("ffmpeg not found — skipping missing-file test");
         return;
     };
+    let clip = make_clip(&tools, "disappears", "yuv420p");
+    let mut dec = FfmpegCliDecoder::open(tools, &clip.0, PipeFormat::default()).expect("open+probe");
+    // Moved between opening and the first spawn: the same thing a seek runs into,
+    // but also possible on Windows, where a file being read can't be moved.
+    let moved = TempClip(clip.0.with_extension("moved.mkv"));
+    std::fs::rename(&clip.0, &moved.0).expect("move the clip");
+
+    let error = dec.frame_at(0.0).expect_err("the file is gone").to_string();
+    assert!(error.contains("no longer there"), "unhelpful message: {error}");
+    assert!(dec.frame_at(0.04).expect("reported once only").is_none());
+
+    // Back again: a later request recovers by itself.
+    std::fs::rename(&moved.0, &clip.0).expect("move the clip back");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(dec.frame_at(0.08).expect("decode again").is_some());
+}
+
+#[test]
+fn an_unreadable_file_reports_what_ffmpeg_said() {
+    let Some(tools) = FfmpegTools::locate() else {
+        eprintln!("ffmpeg not found — skipping unreadable-file test");
+        return;
+    };
+    let clip = make_clip(&tools, "unreadable", "yuv420p");
+    let mut dec = FfmpegCliDecoder::open(tools, &clip.0, PipeFormat::default()).expect("open+probe");
+    std::fs::write(&clip.0, "not a video").expect("overwrite the clip");
+    let error = dec.frame_at(0.0).expect_err("not a video any more").to_string();
+    assert!(error.contains("Invalid data"), "ffmpeg's reason is missing: {error}");
+}
+
+#[test]
+fn decodes_real_clip_forward_and_backward() {
     let Some(tools) = FfmpegTools::locate() else {
         eprintln!("ffmpeg not found on PATH — skipping real-decode test");
         return;
     };
     eprintln!("using ffmpeg={}", tools.ffmpeg.display());
+    let (clip, _cleanup) = clip_or_generated(&tools, "VICOMP_TEST_CLIP", "yuv420p");
 
     // 8-bit limited-range BT.709 yuv420p — no prober involved here.
     let pipe = PipeFormat::default();
@@ -73,7 +146,7 @@ fn decodes_real_clip_forward_and_backward() {
 /// requested — exactly what produced the mislabeled clips originally dropped into
 /// `assets/`, see `assets/README.md`), the real per-frame size no longer divides
 /// evenly into what we asked for.
-fn assert_pipe_byte_aligned(tools: &FfmpegTools, clip: &std::path::Path, format: PixelFormat, width: u32, height: u32) {
+fn assert_pipe_byte_aligned(tools: &FfmpegTools, clip: &Path, format: PixelFormat, width: u32, height: u32) {
     let output = std::process::Command::new(&tools.ffmpeg)
         .args(["-nostdin", "-loglevel", "error", "-i"])
         .arg(clip)
@@ -100,10 +173,6 @@ fn assert_pipe_byte_aligned(tools: &FfmpegTools, clip: &std::path::Path, format:
 /// one frame through the normal `Decoder` path, and independently re-verify the raw
 /// pipe's byte alignment (see [`assert_pipe_byte_aligned`]).
 fn verify_format_clip(env_var: &str, expected: PixelFormat) {
-    let Some(clip) = std::env::var_os(env_var) else {
-        eprintln!("{env_var} not set — skipping format-verification test");
-        return;
-    };
     let Some(tools) = FfmpegTools::locate() else {
         eprintln!("ffmpeg not found on PATH — skipping format-verification test");
         return;
@@ -112,7 +181,7 @@ fn verify_format_clip(env_var: &str, expected: PixelFormat) {
         eprintln!("mediainfo not found on PATH — skipping format-verification test");
         return;
     };
-    let clip = std::path::PathBuf::from(clip);
+    let (clip, _cleanup) = clip_or_generated(&tools, env_var, expected.ffmpeg_pix_fmt());
 
     let info = prober.probe(&clip).expect("mediainfo probe");
     eprintln!(
@@ -142,9 +211,8 @@ fn verify_format_clip(env_var: &str, expected: PixelFormat) {
 /// to `default()` in `read_next`, so a full-range or BT.601 source rendered as if it
 /// were limited-range BT.709 (washed out / wrong hues).
 ///
-/// Unlike the tests above this one needs no external asset — it synthesizes both clips
-/// with the ffmpeg it already located, using `ffv1` in Matroska so no third-party
-/// encoder (libx264 &c.) has to be present in the user's build.
+/// Makes its own clips rather than using [`make_clip`], since each needs its own
+/// colour flags.
 #[test]
 fn colour_range_and_matrix_reach_decoded_frames() {
     let Some(tools) = FfmpegTools::locate() else {

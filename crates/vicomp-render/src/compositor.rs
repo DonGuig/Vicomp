@@ -1245,15 +1245,11 @@ mod tests {
     /// upload → shader — proving the 4:2:2/4:4:4 real-world path (never exercised by
     /// the synthetic tests above, which only cover 4:2:0 and flat single-plane-value
     /// frames) actually renders without error and produces a plausible,
-    /// non-degenerate color. Skips cleanly if the env var, ffmpeg, mediainfo, or a
-    /// suitable adapter aren't available — same pattern as
-    /// `crates/vicomp-decode/tests/ffmpeg_decode.rs`'s format-verification tests,
+    /// non-degenerate color. Uses the clip named by the env var, else makes one in
+    /// `pix_fmt`. Skips cleanly without ffmpeg, mediainfo, or a suitable adapter —
+    /// same pattern as `crates/vicomp-decode/tests/ffmpeg_decode.rs`'s format-verification tests,
     /// which this complements (those prove decode; this proves decode *and* render).
-    fn render_real_clip(env_var: &str) {
-        let Some(clip) = std::env::var_os(env_var) else {
-            eprintln!("{env_var} not set — skipping real-clip render test");
-            return;
-        };
+    fn render_real_clip(env_var: &str, pix_fmt: &str) {
         let Some(tools) = vicomp_decode::ffmpeg_cli::FfmpegTools::locate() else {
             eprintln!("ffmpeg not found on PATH — skipping real-clip render test");
             return;
@@ -1263,7 +1259,20 @@ mod tests {
             return;
         };
         let Some((_guard, device, queue)) = test_device(true) else { return };
-        let clip = std::path::PathBuf::from(clip);
+        let generated = std::env::temp_dir().join(format!("vicomp-render-{}-{pix_fmt}.mkv", std::process::id()));
+        let clip = std::env::var_os(env_var).map_or_else(|| generated.clone(), std::path::PathBuf::from);
+        if clip == generated {
+            // A flat colour, so the centre pixel is certain not to be black. FFV1 is
+            // built into every ffmpeg.
+            let status = std::process::Command::new(&tools.ffmpeg)
+                .args(["-nostdin", "-loglevel", "error", "-y"])
+                .args(["-f", "lavfi", "-i", "color=orange:size=160x120:rate=25:duration=1"])
+                .args(["-pix_fmt", pix_fmt, "-c:v", "ffv1"])
+                .arg(&clip)
+                .status()
+                .expect("spawn ffmpeg to make the clip");
+            assert!(status.success(), "ffmpeg failed to write the test clip");
+        }
 
         let info = prober.probe(&clip).expect("mediainfo probe");
         let pipe = vicomp_decode::PipeFormat::from_video_info(&info);
@@ -1272,6 +1281,8 @@ mod tests {
 
         let mut dec = vicomp_decode::ffmpeg_cli::FfmpegCliDecoder::open(tools, &clip, pipe).expect("open+probe");
         let frame = dec.frame_at(0.0).expect("decode t=0").expect("frame at t=0");
+        drop(dec);
+        let _ = std::fs::remove_file(&generated);
 
         let mut res = CompositorResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         let uniforms =
@@ -1289,11 +1300,11 @@ mod tests {
 
     #[test]
     fn renders_real_422_10bit_clip() {
-        render_real_clip("VICOMP_TEST_CLIP_422_10B");
+        render_real_clip("VICOMP_TEST_CLIP_422_10B", "yuv422p10le");
     }
 
     #[test]
     fn renders_real_444_12bit_clip() {
-        render_real_clip("VICOMP_TEST_CLIP_444_12B");
+        render_real_clip("VICOMP_TEST_CLIP_444_12B", "yuv444p12le");
     }
 }

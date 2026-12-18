@@ -33,8 +33,8 @@ as shown, but give these specific env vars an absolute path (or
 
 The pixel-format pipeline (`PixelFormat::from_video_info` choosing the raw ffmpeg
 `-pix_fmt` per source — see `crates/vicomp-decode/src/frame.rs`) has dedicated,
-env-gated tests in `crates/vicomp-decode/tests/ffmpeg_decode.rs` that only run when
-a matching real clip is provided, same skip-if-unset pattern as `VICOMP_TEST_CLIP`:
+tests in `crates/vicomp-decode/tests/ffmpeg_decode.rs`. They make their own FFV1 clips
+by default; set these to run them on real ones instead, same as `VICOMP_TEST_CLIP`:
 
 ```sh
 VICOMP_TEST_CLIP_420_10B="$(pwd)/assets/clip_420_10bits.mp4" \
