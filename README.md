@@ -4,7 +4,7 @@ Native side-by-side video **comparison** tool: open up to two videos, play them
 synchronized on a master clock with per-source time offsets, and compare
 frame-accurately — built in Rust with egui + wgpu.
 
-> Open source under GPL-3.0-or-later (see `LICENSE`). Ships with `ffmpeg`
+> © 2026 Guillaume Couturier. Open source under GPL-3.0-or-later (see `LICENSE`). Ships with `ffmpeg`
 > (decode) and `mediainfo` (metadata) as bundled command-line tools.
 
 ## Workspace layout

@@ -6,6 +6,7 @@ fn main() {
     {
         let mut res = winres::WindowsResource::new();
         res.set_icon("assets/icon.ico");
+        res.set("LegalCopyright", "© 2026 Guillaume Couturier");
         res.compile().expect("failed to embed Windows icon resource");
     }
 }

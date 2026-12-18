@@ -37,6 +37,7 @@ muda = { version = "0.20", default-features = false }
 product-name = "Vicomp"
 identifier = "io.hal-art.vicomp"
 description = "Side-by-side video comparison"
+copyright = "© 2026 Guillaume Couturier"
 # Shipped as a plain file (Contents/Resources/ on macOS, beside vicomp.exe on
 # Windows) rather than as `license-file`, which would turn it into a click-through
 # agreement on the DMG and installer: the GPL needs no acceptance to run (§9).

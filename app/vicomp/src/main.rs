@@ -286,7 +286,7 @@ mod macos_menu {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             // Otherwise macOS adds the bundle's build number, a mere timestamp, after it.
             short_version: Some(String::new()),
-            copyright: Some("Free software under the GNU GPL, version 3 or later".into()),
+            copyright: Some("© 2026 Guillaume Couturier\nFree software under the GNU GPL, version 3 or later".into()),
             // MediaInfo's license asks for its sentence, word for word.
             credits: Some(
                 "Side-by-side video comparison\n\
