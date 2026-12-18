@@ -20,8 +20,8 @@
 
         // --- Packaging (see README "Package") -------------------------------------
         // cargo-packager doesn't build the binary itself (its hook can't see
-        // --target), so each "package:" task depends on a hidden release build for
-        // the same target. Output lands in target/<triple>/release/.
+        // --target), so each macOS "package:" task depends on a hidden release build
+        // for the same target. Output lands in target/<triple>/release/.
 
         {
             "label": "build release aarch64-apple-darwin",
@@ -36,14 +36,6 @@
             "type": "cargo",
             "command": "build",
             "args": ["-p", "vicomp", "--release", "--target", "x86_64-apple-darwin"],
-            "problemMatcher": ["$rustc"],
-            "hide": true
-        },
-        {
-            "label": "build release x86_64-pc-windows-msvc",
-            "type": "cargo",
-            "command": "build",
-            "args": ["-p", "vicomp", "--release", "--target", "x86_64-pc-windows-msvc"],
             "problemMatcher": ["$rustc"],
             "hide": true
         },
@@ -70,12 +62,13 @@
             "problemMatcher": []
         },
         {
-            // Run from VS Code on Windows: NSIS packaging only works there.
+            // NSIS packaging only works on Windows, so on a Mac this goes through the
+            // Parallels VM. Both scripts do their own release build.
             "label": "package: Windows (x64)",
             "type": "shell",
-            "command": "cargo",
-            "args": ["packager", "-p", "vicomp", "--release", "--target", "x86_64-pc-windows-msvc", "-f", "nsis"],
-            "dependsOn": "build release x86_64-pc-windows-msvc",
+            "command": "./scripts/package-windows-vm.sh",
+            "windows": { "command": "cmd /c scripts\\package-windows.cmd" },
+            "options": { "cwd": "${workspaceFolder}" },
             "problemMatcher": []
         }
     ]

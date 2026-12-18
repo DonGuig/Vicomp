@@ -49,10 +49,12 @@ T=aarch64-apple-darwin        # or x86_64-apple-darwin
 cargo build --release -p vicomp --target $T
 CI=true cargo packager -p vicomp --release --target $T -f dmg
 
-# Windows (on Windows): an NSIS installer, ffmpeg.exe + mediainfo.exe beside vicomp.exe
-cargo build --release -p vicomp --target x86_64-pc-windows-msvc
-cargo packager -p vicomp --release --target x86_64-pc-windows-msvc -f nsis
+# Windows: an NSIS installer, ffmpeg.exe + mediainfo.exe beside vicomp.exe
+scripts\package-windows.cmd        # on Windows
+./scripts/package-windows-vm.sh    # from a Mac, through a Parallels "Windows 11" VM
 ```
+
+VS Code has all of these under Run & Debug and Run Task.
 
 Output lands in `target/<triple>/release/`. `CI=true` skips create-dmg's
 AppleScript pass that arranges the DMG's Finder window, which macOS blocks

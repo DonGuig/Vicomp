@@ -26,7 +26,6 @@
         // ffmpeg/mediainfo from Contents/MacOS/ exactly as a user's copy will. PATH
         // is cut down to what a Finder-launched app gets, so a system ffmpeg can't
         // quietly stand in for a missing bundled one. (The .dmg is built alongside.)
-        // No Windows equivalent: there the packaged app only exists once installed.
         {
             "name": "Package & run macOS (Apple Silicon)",
             "type": "lldb",
@@ -46,6 +45,18 @@
             "program": "${workspaceFolder}/target/x86_64-apple-darwin/release/Vicomp.app/Contents/MacOS/vicomp",
             "args": [],
             "env": { "PATH": "/usr/bin:/bin:/usr/sbin:/sbin" },
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            // Packages only: a packaged Windows app doesn't exist until installed, so
+            // there is nothing to debug. `node-terminal` is VS Code's built-in way to
+            // run a plain command from this menu; no Node involved. On a Mac the work
+            // happens in the Parallels VM.
+            "name": "Package Windows (x64)",
+            "type": "node-terminal",
+            "request": "launch",
+            "command": "./scripts/package-windows-vm.sh",
+            "windows": { "command": "cmd /c scripts\\package-windows.cmd" },
             "cwd": "${workspaceFolder}"
         }
     ]
