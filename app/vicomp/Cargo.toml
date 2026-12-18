@@ -58,5 +58,13 @@ icons = ["assets/Vicomp.icns"]
 # vicomp.exe, which is where `locate_bundled` looks first.
 external-binaries = ["vendor/ffmpeg/ffmpeg", "vendor/mediainfo/mediainfo"]
 
+[package.metadata.packager.macos]
+# "-" is an ad hoc signature: it names no developer, so macOS still asks users to allow
+# the app, but it seals the bundle. Without it a downloaded copy is reported as "damaged"
+# with no way to allow it, which never shows on the Mac that built it.
+signing-identity = "-"
+# What the bundled ffmpeg needs; Vicomp itself would run on older versions.
+minimum-system-version = "12.0"
+
 [package.metadata.packager.nsis]
 installer-icon = "assets/icon.ico"

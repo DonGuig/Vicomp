@@ -71,7 +71,8 @@ binaries are gitignored; see each folder's README.
 
 Packaging: **cargo-packager**, config in `app/vicomp/Cargo.toml`
 (`[package.metadata.packager]`). One package per architecture (no universal
-binaries): `.dmg` on macOS, NSIS installer on Windows. Unsigned for now. It doesn't
+binaries): `.dmg` on macOS, NSIS installer on Windows. No developer certificate for now: Windows is unsigned, macOS
+is signed ad hoc (required, or downloaded copies are reported as "damaged"). It doesn't
 build the binary itself (its hook can't see `--target`), so `cargo build --target`
 first; commands are in the README. The GPL `LICENSE` ships as a plain resource, not
 as `license-file`, which would make it a click-through agreement. The notices for

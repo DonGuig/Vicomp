@@ -2,8 +2,9 @@ FFmpeg in Vicomp
 ================
 
 Vicomp runs the `ffmpeg` program that ships next to it as a separate process. These
-are unmodified builds made by others, licensed as a whole under the GNU General Public
-License, version 3 or later. Its text is in the LICENSE file shipped with Vicomp.
+are builds made by others, unmodified except that the code signature of the macOS ones
+is replaced. They are licensed as a whole under the GNU General Public License, version
+3 or later. Its text is in the LICENSE file shipped with Vicomp.
 
 macOS (Apple Silicon and Intel): ffmpeg 9.1, built by Martin Riedl
   Build         https://ffmpeg.martin-riedl.de/

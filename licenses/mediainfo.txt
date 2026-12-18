@@ -5,7 +5,7 @@ This product uses MediaInfo library, Copyright (c) 2002-2025 MediaArea.net SARL.
 
 Vicomp runs the `mediainfo` program that ships next to it as a separate process. It is
 MediaArea's own command-line build, version 26.05, unmodified except that the macOS one
-was split into its Apple Silicon and Intel halves.
+was split into its Apple Silicon and Intel halves and had its code signature replaced.
 
   Project https://mediaarea.net/en/MediaInfo
   Source  https://mediaarea.net/download/source/mediainfo/26.05/
