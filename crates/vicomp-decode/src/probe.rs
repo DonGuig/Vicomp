@@ -9,7 +9,7 @@
 //! always be present.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Deserialize;
 use vicomp_core::{ScanType, VideoInfo};
@@ -50,7 +50,7 @@ impl MediaInfoProber {
 
 impl Prober for MediaInfoProber {
     fn probe(&self, media: &Path) -> Result<VideoInfo, DecodeError> {
-        let output = Command::new(&self.bin)
+        let output = crate::tool_command(&self.bin)
             .arg("--Output=JSON")
             .arg(media)
             .stdin(Stdio::null())

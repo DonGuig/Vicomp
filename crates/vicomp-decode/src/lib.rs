@@ -65,6 +65,24 @@ pub(crate) fn locate_bundled(tool: &str) -> Option<PathBuf> {
     which(tool)
 }
 
+/// A [`Command`](std::process::Command) for one of the CLI tools, set up so that
+/// running it never shows a window. Use this rather than `Command::new` for every
+/// tool spawn: they are console programs, and a packaged Vicomp is a windowed one
+/// with no console to lend them, so Windows would otherwise pop up a fresh terminal
+/// per spawn (each open and each reseek). A dev build has a console and hides the
+/// mistake. `vicomp-audio`, which doesn't depend on this crate, does the same.
+pub(crate) fn tool_command(bin: &std::path::Path) -> std::process::Command {
+    #[allow(unused_mut)] // only Windows has anything to set
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Locate an executable on `PATH` (cross-platform, honoring `PATHEXT` on Windows).
 /// Shared by the decode and probe backends, which each shell out to a CLI tool.
 pub(crate) fn which(name: &str) -> Option<PathBuf> {

@@ -460,7 +460,16 @@ fn spawn_ffmpeg(
     channels: usize,
 ) -> std::io::Result<(Child, std::process::ChildStdout)> {
     let ss = pts.max(0.0);
-    let mut child = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    // No terminal window per spawn in a packaged build; see `tool_command` in
+    // vicomp-decode, which this crate deliberately doesn't depend on.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .args(["-nostdin", "-loglevel", "error"])
         // `-ss` before `-i`: fast, accurate seek in modern ffmpeg (same as video path).
         .args(["-ss", &format!("{ss:.6}")])

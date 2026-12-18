@@ -14,7 +14,7 @@
 
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use vicomp_core::{frame_index_at, frame_start_pts, Seconds, VideoInfo};
 
@@ -49,7 +49,7 @@ impl FfmpegTools {
 fn probe(tools: &FfmpegTools, media: &Path) -> Result<VideoInfo, DecodeError> {
     // `-i` with no output makes ffmpeg print stream info then exit non-zero;
     // that non-zero status is expected, so we parse stderr regardless.
-    let output = Command::new(&tools.ffmpeg)
+    let output = crate::tool_command(&tools.ffmpeg)
         .args(["-hide_banner", "-i"])
         .arg(media)
         .stdin(Stdio::null())
@@ -198,7 +198,7 @@ impl FfmpegCliDecoder {
     fn spawn(&mut self, from_index: i64) -> Result<(), DecodeError> {
         self.kill_child();
         let ss = frame_start_pts(from_index.max(0), self.info.fps);
-        let mut child = Command::new(&self.tools.ffmpeg)
+        let mut child = crate::tool_command(&self.tools.ffmpeg)
             .args(["-nostdin", "-loglevel", "error"])
             // `-ss` before `-i`: fast and, in modern ffmpeg, accurate (decode-and-discard).
             .args(["-ss", &format!("{ss:.6}")])
