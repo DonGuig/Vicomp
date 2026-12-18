@@ -370,7 +370,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Vicomp")
+            .with_title(concat!("Vicomp ", env!("CARGO_PKG_VERSION")))
             .with_inner_size([1400.0, 720.0])
             .with_icon(eframe::icon_data::from_png_bytes(APP_ICON_PNG).expect("bundled icon PNG is valid")),
         ..Default::default()
