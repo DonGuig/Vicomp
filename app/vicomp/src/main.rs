@@ -586,6 +586,8 @@ struct App {
     /// keeps it up — reaching for a button must not make the button leave.
     /// `Rect::NOTHING` whenever the overlay isn't on screen.
     toolbar_overlay_rect: egui::Rect,
+    /// Where the window was on the last pass, to notice it being moved or resized.
+    last_window_rect: Option<egui::Rect>,
     /// Set by the macOS menu item's handler, on AppKit's thread, and consumed on the
     /// next frame. An `AtomicBool` rather than a channel because there is exactly one
     /// actionable item in the menu, and "it was picked" is all it has to say.
@@ -662,6 +664,7 @@ impl App {
             pointer_stirred_at: std::time::Instant::now(),
             last_pointer: None,
             toolbar_overlay_rect: egui::Rect::NOTHING,
+            last_window_rect: None,
             #[cfg(target_os = "macos")]
             fullscreen_requested,
             #[cfg(target_os = "macos")]
@@ -829,6 +832,11 @@ impl App {
         // Raised after the loop rather than inside it: `self.toast()` takes
         // `&mut self`, which the `iter_mut()` borrow below rules out.
         let mut decode_err = None;
+        // Windows holds up redraws while a window is dragged: passes went from 9 ms apart
+        // to 50 ms when measured, whatever the present mode. Those frames really are
+        // lost, but that says nothing about the video, so they aren't reported.
+        let window_rect = self.egui_ctx.input(|i| i.viewport().outer_rect);
+        let window_moved = std::mem::replace(&mut self.last_window_rect, window_rect) != window_rect;
         let (playing, rate, now) = (self.clock.is_playing(), self.clock.rate(), std::time::Instant::now());
         for (slot, src) in self.sources.iter_mut().enumerate() {
             let Some(src) = src else { continue };
@@ -836,7 +844,7 @@ impl App {
             src.out_of_bounds = target < 0.0 || target > src.info.duration;
             // Read every pass so that drops nobody should count don't pile up.
             let undisplayed = src.worker.take_dropped();
-            if src.out_of_bounds || !playing {
+            if src.out_of_bounds || !playing || window_moved {
                 src.drops.reset();
             } else if let Some(n) = src.drops.observe(now, target, rate, src.info.fps, undisplayed) {
                 let frames = if n == 1 { "frame" } else { "frames" };
