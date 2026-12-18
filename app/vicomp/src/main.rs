@@ -442,15 +442,85 @@ struct Source {
     /// Whether the timeline is currently outside this source's own span.
     out_of_bounds: bool,
     drops: DropMeter,
+    /// This source's dropped-frames notice, refreshed every second while it lasts.
+    /// Kept here rather than in `App::toast` because it is shown under its own video,
+    /// and must neither push out a failure nor the other source's notice.
+    drop_notice: Option<Toast>,
 }
 
 /// A transient message over the video area.
 struct Toast {
     msg: String,
     raised: std::time::Instant,
-    /// A dropped-frames notice, refreshed every second while it lasts. It must not
-    /// push out a real failure that is still being read.
-    is_drops: bool,
+}
+
+impl Toast {
+    /// Seconds at full opacity, then seconds spent fading to nothing.
+    const HOLD: f32 = 4.0;
+    const FADE: f32 = 0.8;
+
+    fn new(msg: impl Into<String>) -> Self {
+        Self { msg: msg.into(), raised: std::time::Instant::now() }
+    }
+
+    fn expired(&self) -> bool {
+        self.raised.elapsed().as_secs_f32() >= Self::HOLD + Self::FADE
+    }
+
+    /// Paint as a pill, holding steady before fading out. `place` gets the pill's size
+    /// and returns its top-left corner. Only painted, never interactive, so it can't
+    /// swallow a click meant for whatever is underneath it.
+    fn paint(&self, painter: &egui::Painter, max_width: f32, place: impl FnOnce(egui::Vec2) -> egui::Pos2) {
+        if self.expired() {
+            return;
+        }
+        let age = self.raised.elapsed().as_secs_f32();
+        let alpha = ((Self::HOLD + Self::FADE - age) / Self::FADE).clamp(0.0, 1.0);
+        // Nothing else necessarily drives a repaint while paused, so the toast has
+        // to ask for its own: one frame at the end of the hold, then continuously
+        // through the fade. Without this it would sit there until the next mouse
+        // move, which reads as the app being stuck.
+        if age < Self::HOLD {
+            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f32(Self::HOLD - age));
+        } else {
+            painter.ctx().request_repaint();
+        }
+        let scale = |a: f32| (a * alpha) as u8;
+        let padding = egui::vec2(12.0, 7.0);
+        let text = egui::Color32::from_rgba_unmultiplied(255, 220, 210, scale(255.0));
+        // Failures can quote a whole file path; wrap rather than run off the side.
+        let galley = painter.layout(
+            self.msg.clone(),
+            egui::TextStyle::Body.resolve(&painter.ctx().global_style()),
+            text,
+            (max_width - 2.0 * padding.x).max(40.0),
+        );
+        let size = galley.size() + 2.0 * padding;
+        let pill = egui::Rect::from_min_size(place(size), size);
+        painter.rect(
+            pill,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(48, 20, 16, scale(235.0)),
+            egui::Stroke::new(1.0, WARNING.gamma_multiply(alpha)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pill.min + padding, galley, text);
+    }
+}
+
+/// Where the top of a notice of height `height` goes for a video whose picture ends at
+/// `picture_bottom` in a pane ending at `pane_bottom`: just beneath the picture or, when
+/// the picture leaves no room there, inside it.
+fn notice_top(picture_bottom: f32, pane_bottom: f32, height: f32) -> f32 {
+    const GAP: f32 = 8.0;
+    /// Clears the info bar at its tallest, whether or not it is up, so that the notice
+    /// doesn't jump when the mouse enters the picture.
+    const INFO_BAR: f32 = 44.0;
+    if pane_bottom - picture_bottom >= height + 2.0 * GAP {
+        picture_bottom + GAP
+    } else {
+        picture_bottom - INFO_BAR - GAP - height
+    }
 }
 
 struct App {
@@ -576,11 +646,7 @@ impl App {
             master_shift: 0.0,
             // A release always finds its bundled copy; say so up front in a dev
             // checkout that has none, rather than only on the first failed open.
-            toast: ffmpeg.is_none().then(|| Toast {
-                msg: NO_FFMPEG.to_string(),
-                raised: std::time::Instant::now(),
-                is_drops: false,
-            }),
+            toast: ffmpeg.is_none().then(|| Toast::new(NO_FFMPEG)),
             ffmpeg,
             prober,
             supports_16bit,
@@ -690,6 +756,7 @@ impl App {
             error: None,
             out_of_bounds: false,
             drops: DropMeter::default(),
+            drop_notice: None,
         });
         self.recompute_duration();
         self.clock.play();
@@ -699,64 +766,20 @@ impl App {
     /// showing: with no log anywhere to scroll back through, the newest failure is
     /// the only one worth the space.
     fn toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some(Toast { msg: msg.into(), raised: std::time::Instant::now(), is_drops: false });
+        self.toast = Some(Toast::new(msg));
     }
 
-    /// Like [`Self::toast`] for dropped frames, giving way to a failure on screen.
-    fn toast_drops(&mut self, msg: String) {
-        if self.toast.as_ref().is_none_or(|t| t.is_drops) {
-            self.toast = Some(Toast { msg, raised: std::time::Instant::now(), is_drops: true });
-        }
-    }
-
-    /// Paint the pending toast, if any, as a pill above the bottom edge of the main
-    /// window, holding steady before fading itself out. Drawn on its own
-    /// non-interactive foreground layer so it never swallows a click meant for
-    /// whatever is underneath it.
+    /// Paint the pending toast, if any, above the bottom edge of the main window, on
+    /// its own foreground layer so it covers everything else.
     fn show_toast(&mut self, ctx: &egui::Context) {
-        /// Seconds at full opacity, then seconds spent fading to nothing.
-        const HOLD: f32 = 4.0;
-        const FADE: f32 = 0.8;
-
-        let Some(Toast { msg, raised, .. }) = &self.toast else {
-            return;
-        };
-        let age = raised.elapsed().as_secs_f32();
-        if age >= HOLD + FADE {
-            self.toast = None;
-            return;
-        }
-        let alpha = ((HOLD + FADE - age) / FADE).clamp(0.0, 1.0);
-        // Nothing else necessarily drives a repaint while paused, so the toast has
-        // to ask for its own: one frame at the end of the hold, then continuously
-        // through the fade. Without this it would sit there until the next mouse
-        // move, which reads as the app being stuck.
-        if age < HOLD {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f32(HOLD - age));
-        } else {
-            ctx.request_repaint();
-        }
-        let scale = |a: f32| (a * alpha) as u8;
-        egui::Area::new(egui::Id::new("toast"))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(48, 20, 16, scale(235.0)))
-                    .stroke(egui::Stroke::new(1.0, WARNING.gamma_multiply(alpha)))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(12, 7))
-                    .show(ui, |ui| {
-                        // Failures can quote a whole file path; wrap rather than run
-                        // off the window.
-                        ui.set_max_width(560.0);
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .color(egui::Color32::from_rgba_unmultiplied(255, 220, 210, scale(255.0))),
-                        );
-                    });
+        self.toast.take_if(|t| t.expired());
+        if let Some(toast) = &self.toast {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toast")));
+            toast.paint(&painter, screen.width().min(584.0), |size| {
+                egui::pos2(screen.center().x - size.x / 2.0, screen.bottom() - 20.0 - size.y)
             });
+        }
     }
 
     /// Timeline spans to the latest source end, and position 0 is pinned to
@@ -806,7 +829,6 @@ impl App {
         // Raised after the loop rather than inside it: `self.toast()` takes
         // `&mut self`, which the `iter_mut()` borrow below rules out.
         let mut decode_err = None;
-        let mut drops = Vec::new();
         let (playing, rate, now) = (self.clock.is_playing(), self.clock.rate(), std::time::Instant::now());
         for (slot, src) in self.sources.iter_mut().enumerate() {
             let Some(src) = src else { continue };
@@ -817,7 +839,8 @@ impl App {
             if src.out_of_bounds || !playing {
                 src.drops.reset();
             } else if let Some(n) = src.drops.observe(now, target, rate, src.info.fps, undisplayed) {
-                drops.push(format!("{} {n}", SLOT_NAMES[slot]));
+                let frames = if n == 1 { "frame" } else { "frames" };
+                src.drop_notice = Some(Toast::new(format!("{n} {frames} dropped in the last second")));
             }
             if target > src.info.duration {
                 // Past this source's own end (it's shorter than others) — show
@@ -870,9 +893,6 @@ impl App {
         }
         if let Some(msg) = decode_err {
             self.toast(msg);
-        }
-        if !drops.is_empty() {
-            self.toast_drops(format!("Dropped frames in the last second: {}", drops.join(", ")));
         }
     }
 
@@ -1828,6 +1848,17 @@ impl eframe::App for App {
                     ui.painter().galley(pane.center() - galley.size() / 2.0, galley, color);
                 }
 
+                // Beneath this slot's own video. In `Split` both share one picture, so
+                // each notice is centred under its own half, and clipped to it.
+                if let Some(notice) = &src.drop_notice {
+                    notice.paint(&ui.painter().with_clip_rect(pane), anchor.width() - 16.0, |size| {
+                        egui::pos2(
+                            anchor.center().x - size.x / 2.0,
+                            notice_top(picture.bottom(), pane.bottom(), size.y),
+                        )
+                    });
+                }
+
                 // Small, sober "replace" button in the corner, shown only while
                 // hovering this pane's picture — the loaded-slot counterpart to the
                 // big empty-slot button, without competing with it visually.
@@ -2448,5 +2479,19 @@ impl eframe::App for App {
         if self.clock.is_playing() {
             root.ctx().request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_goes_beneath_the_picture_or_inside_it_when_there_is_no_room() {
+        // Letterboxed: in the black band under the picture.
+        assert_eq!(notice_top(600.0, 800.0, 30.0), 608.0);
+        // Picture filling the pane's height: inside, clear of the info bar.
+        let top = notice_top(800.0, 800.0, 30.0);
+        assert!(top + 30.0 < 800.0 - 40.0, "{top}");
     }
 }
