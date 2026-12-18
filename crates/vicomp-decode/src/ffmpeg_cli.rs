@@ -204,11 +204,14 @@ impl FfmpegCliDecoder {
             .args(["-ss", &format!("{ss:.6}")])
             .arg("-i")
             .arg(&self.media)
+            // `-fps_mode`, not its old spelling `-vsync`: recent ffmpeg (seen with 9.1)
+            // has dropped the latter and exits on it without emitting a single frame.
+            // Needs ffmpeg 5.1+, which only matters for the dev-build `PATH` fallback.
             .args([
                 "-an",
                 "-f", "rawvideo",
                 "-pix_fmt", self.pipe.format.ffmpeg_pix_fmt(),
-                "-vsync", "passthrough",
+                "-fps_mode", "passthrough",
                 "-",
             ])
             .stdin(Stdio::null())

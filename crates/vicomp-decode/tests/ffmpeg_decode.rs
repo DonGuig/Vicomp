@@ -77,7 +77,7 @@ fn assert_pipe_byte_aligned(tools: &FfmpegTools, clip: &std::path::Path, format:
     let output = std::process::Command::new(&tools.ffmpeg)
         .args(["-nostdin", "-loglevel", "error", "-i"])
         .arg(clip)
-        .args(["-an", "-f", "rawvideo", "-pix_fmt", format.ffmpeg_pix_fmt(), "-vsync", "passthrough", "-"])
+        .args(["-an", "-f", "rawvideo", "-pix_fmt", format.ffmpeg_pix_fmt(), "-fps_mode", "passthrough", "-"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn ffmpeg");
