@@ -631,6 +631,14 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Dark only, whatever the system uses: the overlays are drawn for it, and bright
+        // chrome around a picture skews how its tones are judged. egui's theme stops at
+        // the window's contents, so the title bar (and on macOS the rest of the app's
+        // windows) has to be told separately.
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+
         // Reuse eframe's wgpu device to build the compositor's GPU resources, and
         // stash them where the paint callbacks can reach them.
         let render_state = cc
