@@ -5,8 +5,10 @@
 //! is exhaustively unit-tested, so the synchronization math can be trusted.
 
 mod clock;
+mod drops;
 
 pub use clock::{frame_index_at, frame_start_pts, PlaybackClock, Seconds};
+pub use drops::DropMeter;
 
 use std::path::PathBuf;
 

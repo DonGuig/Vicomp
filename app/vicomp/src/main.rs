@@ -9,15 +9,15 @@ use std::sync::Arc;
 
 use eframe::egui;
 use vicomp_audio::{db_to_gain, ActiveSource, AudioEngine, MIN_DB};
-use vicomp_core::{frame_index_at, Loupe, PlaybackClock, Seconds, VideoInfo, ViewMode};
+use vicomp_core::{frame_index_at, DropMeter, Loupe, PlaybackClock, Seconds, VideoInfo, ViewMode};
 use vicomp_decode::ffmpeg_cli::{FfmpegCliDecoder, FfmpegTools};
 use vicomp_decode::{default_prober, Decoder, Frame, FrameWorker, Prober};
 use vicomp_render::{fit_quad_scale, CompositorResources, LoupeView, VideoCallback};
 
 const SLOT_NAMES: [&str; 2] = ["A", "B"];
 
-/// The one colour that means "something is wrong": the error toast's border. Warm
-/// enough to read as a warning against the dark chrome without the alarm of pure red.
+/// The one colour that means "something is wrong": the toast's border, and the reason
+/// shown in a pane that can't be decoded. Warm enough to read as a warning against the dark chrome without the alarm of pure red.
 const WARNING: egui::Color32 = egui::Color32::from_rgb(230, 120, 90);
 
 /// Toasted when no ffmpeg was resolved. A packaged build ships one next to the
@@ -437,6 +437,20 @@ struct Source {
     /// resend the same request every repaint while parked on one frame (paused, or
     /// between this source's own frame boundaries).
     last_sent_index: Option<i64>,
+    /// Why there is no picture, while decoding is failing.
+    error: Option<String>,
+    /// Whether the timeline is currently outside this source's own span.
+    out_of_bounds: bool,
+    drops: DropMeter,
+}
+
+/// A transient message over the video area.
+struct Toast {
+    msg: String,
+    raised: std::time::Instant,
+    /// A dropped-frames notice, refreshed every second while it lasts. It must not
+    /// push out a real failure that is still being read.
+    is_drops: bool,
 }
 
 struct App {
@@ -464,9 +478,9 @@ struct App {
     /// since an `R16Unorm` texture can't be created without the feature.
     supports_16bit: bool,
     /// Transient failure message floated over the video area, with the instant it
-    /// was raised so it can time itself out. Only failures land here — anything
+    /// was raised so it can time itself out. Only problems land here — anything
     /// persistent (source metadata) has its own permanent surface.
-    toast: Option<(String, std::time::Instant)>,
+    toast: Option<Toast>,
     /// Text buffer for the editable timecode box. Synced from the clock every
     /// frame except while the box has keyboard focus, so typing isn't clobbered.
     time_edit: String,
@@ -562,7 +576,11 @@ impl App {
             master_shift: 0.0,
             // A release always finds its bundled copy; say so up front in a dev
             // checkout that has none, rather than only on the first failed open.
-            toast: ffmpeg.is_none().then(|| (NO_FFMPEG.to_string(), std::time::Instant::now())),
+            toast: ffmpeg.is_none().then(|| Toast {
+                msg: NO_FFMPEG.to_string(),
+                raised: std::time::Instant::now(),
+                is_drops: false,
+            }),
             ffmpeg,
             prober,
             supports_16bit,
@@ -669,6 +687,9 @@ impl App {
             volume_db: 0.0,
             offset_edit: 0.0,
             last_sent_index: None,
+            error: None,
+            out_of_bounds: false,
+            drops: DropMeter::default(),
         });
         self.recompute_duration();
         self.clock.play();
@@ -678,7 +699,14 @@ impl App {
     /// showing: with no log anywhere to scroll back through, the newest failure is
     /// the only one worth the space.
     fn toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), std::time::Instant::now()));
+        self.toast = Some(Toast { msg: msg.into(), raised: std::time::Instant::now(), is_drops: false });
+    }
+
+    /// Like [`Self::toast`] for dropped frames, giving way to a failure on screen.
+    fn toast_drops(&mut self, msg: String) {
+        if self.toast.as_ref().is_none_or(|t| t.is_drops) {
+            self.toast = Some(Toast { msg, raised: std::time::Instant::now(), is_drops: true });
+        }
     }
 
     /// Paint the pending toast, if any, as a pill above the bottom edge of the main
@@ -690,7 +718,7 @@ impl App {
         const HOLD: f32 = 4.0;
         const FADE: f32 = 0.8;
 
-        let Some((msg, raised)) = &self.toast else {
+        let Some(Toast { msg, raised, .. }) = &self.toast else {
             return;
         };
         let age = raised.elapsed().as_secs_f32();
@@ -720,6 +748,9 @@ impl App {
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(12, 7))
                     .show(ui, |ui| {
+                        // Failures can quote a whole file path; wrap rather than run
+                        // off the window.
+                        ui.set_max_width(560.0);
                         ui.label(
                             egui::RichText::new(msg)
                                 .color(egui::Color32::from_rgba_unmultiplied(255, 220, 210, scale(255.0))),
@@ -775,9 +806,19 @@ impl App {
         // Raised after the loop rather than inside it: `self.toast()` takes
         // `&mut self`, which the `iter_mut()` borrow below rules out.
         let mut decode_err = None;
+        let mut drops = Vec::new();
+        let (playing, rate, now) = (self.clock.is_playing(), self.clock.rate(), std::time::Instant::now());
         for (slot, src) in self.sources.iter_mut().enumerate() {
             let Some(src) = src else { continue };
             let target = master + src.offset;
+            src.out_of_bounds = target < 0.0 || target > src.info.duration;
+            // Read every pass so that drops nobody should count don't pile up.
+            let undisplayed = src.worker.take_dropped();
+            if src.out_of_bounds || !playing {
+                src.drops.reset();
+            } else if let Some(n) = src.drops.observe(now, target, rate, src.info.fps, undisplayed) {
+                drops.push(format!("{} {n}", SLOT_NAMES[slot]));
+            }
             if target > src.info.duration {
                 // Past this source's own end (it's shorter than others) — show
                 // black instead of freezing on the last frame.
@@ -798,7 +839,8 @@ impl App {
                     src.last_sent_index = Some(0);
                 }
                 if let Some(e) = src.worker.take_error() {
-                    decode_err = Some(format!("{} decode error: {e}", SLOT_NAMES[slot]));
+                    decode_err = Some(format!("{}: {e}", SLOT_NAMES[slot]));
+                    src.error = Some(e);
                 }
                 src.current = None;
                 continue;
@@ -816,13 +858,21 @@ impl App {
             // decode latency at all right at the crossing point.
             if let Some(frame) = src.worker.take_frame() {
                 src.current = Some(frame);
+                src.error = None;
             }
+            // After the frame: the worker withdraws its frame when it fails, so an
+            // error here means the one on screen is stale, not merely late.
             if let Some(e) = src.worker.take_error() {
-                decode_err = Some(format!("{} decode error: {e}", SLOT_NAMES[slot]));
+                decode_err = Some(format!("{}: {e}", SLOT_NAMES[slot]));
+                src.current = None;
+                src.error = Some(e);
             }
         }
         if let Some(msg) = decode_err {
             self.toast(msg);
+        }
+        if !drops.is_empty() {
+            self.toast_drops(format!("Dropped frames in the last second: {}", drops.join(", ")));
         }
     }
 
@@ -1762,14 +1812,20 @@ impl eframe::App for App {
                         }
                     }
                 } else {
-                    // The current timeline position falls outside this source.
-                    ui.painter().text(
-                        pane.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Video out of bounds",
+                    // No picture. Say which of the three reasons it is: they call for
+                    // quite different reactions.
+                    let (text, color) = match &src.error {
+                        _ if src.out_of_bounds => ("Video out of bounds", egui::Color32::from_gray(150)),
+                        Some(e) => (e.as_str(), WARNING),
+                        None => ("Loading…", egui::Color32::from_gray(150)),
+                    };
+                    let galley = ui.painter().layout(
+                        text.to_owned(),
                         egui::TextStyle::Body.resolve(ui.style()),
-                        egui::Color32::from_gray(150),
+                        color,
+                        (pane.width() - 40.0).max(60.0),
                     );
+                    ui.painter().galley(pane.center() - galley.size() / 2.0, galley, color);
                 }
 
                 // Small, sober "replace" button in the corner, shown only while

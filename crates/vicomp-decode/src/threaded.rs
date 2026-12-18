@@ -14,7 +14,10 @@ use crate::{Decoder, Frame};
 #[derive(Default)]
 struct WorkerState {
     frame: Option<Arc<Frame>>,
+    /// Whether `frame` has been picked up since it landed.
+    seen: bool,
     error: Option<String>,
+    dropped: u32,
 }
 
 /// Runs a [`Decoder`] on its own thread, decoupling blocking `frame_at` calls from
@@ -42,18 +45,33 @@ impl FrameWorker {
         let handle = std::thread::Builder::new()
             .name("vicomp-decode".into())
             .spawn(move || {
+                let mut last_pts = None;
                 // Blocks here when idle (no busy-spin); ends when `tx` is dropped.
                 while let Ok(first) = rx.recv() {
-                    let target = coalesce_latest(first, &rx);
+                    let (target, superseded) = coalesce_latest(first, &rx);
                     match decoder.frame_at(target) {
                         Ok(Some(frame)) => {
-                            shared_worker.lock().unwrap().frame = Some(Arc::new(frame));
+                            let mut state = shared_worker.lock().unwrap();
+                            // The same frame again means the stream has ended, where
+                            // unserved requests had nothing to show anyway.
+                            if last_pts.replace(frame.pts) != Some(frame.pts) {
+                                let overwritten = u32::from(state.frame.is_some() && !state.seen);
+                                state.dropped += superseded + overwritten;
+                                state.seen = false;
+                            }
+                            state.frame = Some(Arc::new(frame));
+                            state.error = None;
+                            drop(state);
                             wake();
                         }
                         // EOS: leave whatever frame is already resident on screen.
                         Ok(None) => {}
                         Err(e) => {
-                            shared_worker.lock().unwrap().error = Some(e.to_string());
+                            let mut state = shared_worker.lock().unwrap();
+                            // Withdraw the frame, or it would stay up as if paused.
+                            state.frame = None;
+                            state.error = Some(e.to_string());
+                            drop(state);
                             wake();
                         }
                     }
@@ -78,7 +96,16 @@ impl FrameWorker {
     /// UI pass regardless (just a refcount bump), since callers compare pts/identity
     /// against what they're already displaying.
     pub fn take_frame(&self) -> Option<Arc<Frame>> {
-        self.shared.lock().unwrap().frame.clone()
+        let mut state = self.shared.lock().unwrap();
+        state.seen = true;
+        state.frame.clone()
+    }
+
+    /// Frames requested but never shown since the last call, because a newer request
+    /// or frame overtook them. Only a sign of trouble during steady playback: a seek
+    /// overtakes requests by design (see [`vicomp_core::DropMeter`]).
+    pub fn take_dropped(&self) -> u32 {
+        std::mem::take(&mut self.shared.lock().unwrap().dropped)
     }
 
     /// Drains any pending decode error — each one is returned exactly once.
@@ -100,14 +127,15 @@ impl Drop for FrameWorker {
 }
 
 /// Drains `rx` down to whichever value is newest, starting from `first` (the value
-/// that woke the receiver). A free function, not a method, so the actual fix for
+/// that woke the receiver), and counts how many were passed over. A free function, not a method, so the actual fix for
 /// "seeking mid-playback stutters" is unit-testable without spinning up a thread.
-fn coalesce_latest(first: Seconds, rx: &Receiver<Seconds>) -> Seconds {
-    let mut latest = first;
+fn coalesce_latest(first: Seconds, rx: &Receiver<Seconds>) -> (Seconds, u32) {
+    let (mut latest, mut superseded) = (first, 0);
     while let Ok(next) = rx.try_recv() {
         latest = next;
+        superseded += 1;
     }
-    latest
+    (latest, superseded)
 }
 
 #[cfg(test)]
@@ -121,13 +149,13 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(2.0).unwrap();
         tx.send(3.0).unwrap();
-        assert_eq!(coalesce_latest(1.0, &rx), 3.0);
+        assert_eq!(coalesce_latest(1.0, &rx), (3.0, 2));
     }
 
     #[test]
     fn coalesce_latest_returns_first_when_queue_is_empty() {
         let (_tx, rx) = mpsc::channel();
-        assert_eq!(coalesce_latest(5.0, &rx), 5.0);
+        assert_eq!(coalesce_latest(5.0, &rx), (5.0, 0));
     }
 
     /// End-to-end: a real background thread decoding a `SyntheticDecoder`, proving
