@@ -40,7 +40,12 @@ description = "Side-by-side video comparison"
 # Shipped as a plain file (Contents/Resources/ on macOS, beside vicomp.exe on
 # Windows) rather than as `license-file`, which would turn it into a click-through
 # agreement on the DMG and installer: the GPL needs no acceptance to run (§9).
-resources = ["../../LICENSE"]
+resources = [
+    "../../LICENSE",
+    { src = "../../licenses/ffmpeg.txt", target = "licenses/ffmpeg.txt" },
+    { src = "../../licenses/mediainfo.txt", target = "licenses/mediainfo.txt" },
+    { src = "../../licenses/rust-crates.txt", target = "licenses/rust-crates.txt" },
+]
 # The bundle icon, built from the inset rounded-square art (assets/make-macos-icon.swift)
 # with every size Finder asks for. cargo-packager can't build one from a lone 1024 PNG
 # (its icon library has no 1024@1x slot), so it's pre-made; regenerate after changing

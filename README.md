@@ -61,6 +61,16 @@ AppleScript pass that arranges the DMG's Finder window, which macOS blocks
 unless the terminal has Automation permission for Finder. Without it the DMG
 works the same, just without the arranged icon layout.
 
+`licenses/` holds the notices that ship in every package. Refresh them when what
+they describe changes:
+
+```sh
+cargo about generate about.hbs -o licenses/rust-crates.txt   # dependencies (cargo install cargo-about --features cli)
+python3 scripts/ffmpeg-notices.py                            # bundled ffmpeg: update the versions in it first
+```
+
+`licenses/mediainfo.txt` is kept by hand.
+
 Packages are **unsigned** for now: macOS users have to allow the app once in
 System Settings → Privacy & Security, and Windows shows a SmartScreen
 "unknown publisher" prompt.

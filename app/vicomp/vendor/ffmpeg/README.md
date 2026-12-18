@@ -26,6 +26,15 @@ falls back to the `ffmpeg` on `PATH`, and `cargo packager` fails.
 These builds are typically GPL (they enable x264/x265 and similar). That's
 compatible with Vicomp's own GPL-3.0-or-later license, and because ffmpeg runs
 as a separate program the two don't have to share a license anyway. What
-distributing the binary *does* require: ship ffmpeg's license text with it, and
-make the corresponding source for that exact build available (link the build's
-source archive, or host a copy alongside the release).
+distributing the binary *does* require: ship the license texts with it, and make
+the corresponding source for that exact build available. `licenses/ffmpeg.txt`
+does both, linking to the sources, so it has to describe the builds in this folder.
+After replacing one, update the versions in `scripts/ffmpeg-notices.py` and run it.
+
+It currently describes these files (SHA-256):
+
+```
+bc18dd239c4e699e080f0d92d3707004a160da54e12f8d4946e4145080143d40  ffmpeg-aarch64-apple-darwin
+1d6e304464619a50c36dfc9a6a2f08bc124cef7f7901fa66158b9d5df1da9be2  ffmpeg-x86_64-apple-darwin
+ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07  ffmpeg-x86_64-pc-windows-msvc.exe
+```

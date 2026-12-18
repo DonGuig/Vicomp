@@ -17,7 +17,7 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
-    "MPL-2.0",       # weak, file-level copyleft — OK to link into a proprietary app
+    "MPL-2.0",       # weak, file-level copyleft
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "CC0-1.0",
@@ -28,6 +28,10 @@ allow = [
     "GPL-3.0-or-later",
 ]
 confidence-threshold = 0.9
+# egui's built-in fonts. These two licenses cover font files that are only embedded as
+# data, which both allow in any program, so they're accepted for this crate alone and
+# not for code.
+exceptions = [{ crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] }]
 # Our own crates are unpublished workspace members (`publish = false`).
 private = { ignore = true }
 

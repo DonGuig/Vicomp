@@ -14,5 +14,8 @@ it as a subprocess and parses `--Output=JSON` (see
 The macOS download is a universal binary; thinning it gives each
 per-architecture package only the half it can run.
 
+`licenses/mediainfo.txt` ships with it and names the version (26.05): update it
+along with the binaries.
+
 Not committed to git — downloaded manually from
 [mediaarea.net/en/MediaInfo/Download](https://mediaarea.net/en/MediaInfo/Download).

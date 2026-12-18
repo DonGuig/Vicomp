@@ -74,7 +74,9 @@ Packaging: **cargo-packager**, config in `app/vicomp/Cargo.toml`
 binaries): `.dmg` on macOS, NSIS installer on Windows. Unsigned for now. It doesn't
 build the binary itself (its hook can't see `--target`), so `cargo build --target`
 first; commands are in the README. The GPL `LICENSE` ships as a plain resource, not
-as `license-file`, which would make it a click-through agreement. A missing ffmpeg just toasts on open — there is no
+as `license-file`, which would make it a click-through agreement. The notices for
+ffmpeg, MediaInfo and the Rust crates ship from `licenses/`; changing a vendored binary
+or a dependency means refreshing them (README, "Package"). A missing ffmpeg just toasts on open — there is no
 install dialog or user-managed copy any more. There is no
 ffmpeg-based *`Prober`*, though the decoder's own geometry probe does backfill
 decode-critical fields when MediaInfo can't supply them — see the two-probes note
